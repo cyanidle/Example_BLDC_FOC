@@ -67,12 +67,6 @@ public:
     HAL_StatusTypeDef stop() override {
         return motor.stop();
     }
-    HAL_StatusTypeDef set_state(bool state) override {
-        return motor.set_state(state);
-    }
-    bool is_on() const override {
-        return motor.is_on();
-    }
 
     void update() override {
         const micros_t now = micros_64();

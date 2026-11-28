@@ -9,7 +9,6 @@
 #include "fdcan.h"
 
 #include <cyphal/node/node_info_handler.h>
-#include <cyphal/node/registers_handler.hpp>
 #include <cyphal/providers/G4CAN.h>
 
 #include <uavcan/node/Mode_1_0.h>
@@ -338,11 +337,12 @@ void loop_phase_timing(LoopPhase phase, micros_t& mark) {
     serial_line_debug("boot: motor init");
     HAL_IMPORTANT(motor->init())
     // The bridge comes up enabled: `motor.start()` pulses the driver's enable
-    // line and leaves it asserted. The debug serial channel owns that state
-    // (`E0`/`E1`) — no Cyphal command, config write or register access changes
-    // it. An enabled wheel does not move on its own: the set-point is zero at
-    // boot and the six-step controller coasts while the target voltage is zero.
-    serial_line_debug("boot: motor enabled");
+    // line and leaves it asserted, and nothing disables it afterwards — a
+    // latched gate-driver fault is cleared by the reset command (serial `Z`,
+    // the CAN module command), which repeats this stop/start pulse. An enabled
+    // wheel does not move on its own: the set-point is zero at boot and the
+    // controller coasts while the target is zero.
+    serial_line_debug("boot: bridge started");
     HAL_IMPORTANT(motor->start())
 
     // Last saved parameters win over the compiled-in defaults, so a wheel that
@@ -403,7 +403,7 @@ void loop_phase_timing(LoopPhase phase, micros_t& mark) {
                     case MotorFault::INVALID_COMMAND: reason = "non-finite voltage command"; break;
                     case MotorFault::STALLED: reason = "stalled; send zero to rearm"; break;
                     case MotorFault::OVERCURRENT: reason = "overcurrent; send zero to rearm"; break;
-                    case MotorFault::DRIVER_FAULT: reason = "gate driver fault; disable/enable to rearm"; break;
+                    case MotorFault::DRIVER_FAULT: reason = "gate driver fault; reset to rearm"; break;
                 }
                 uavcan_diagnostic_Record_1_1 msg = {};
                 msg.severity.value = fault == MotorFault::NONE ?
@@ -644,8 +644,7 @@ void in_loop_reporting(millis_t current_t) {
 
 // Target wheel speed command, wheel rad/s. Enters closed-loop speed
 // regulation; the backend resets its regulator when the mode changes so a
-// stale integral from a previous set-point does not kick the motor. It does
-// not enable: the enable state belongs to the debug serial channel.
+// stale integral from a previous set-point does not kick the motor.
 class SpeedCommandSub: public AbstractSubscription<Real32> {
 public:
     SpeedCommandSub(InterfacePtr interface, CanardPortID port_id): AbstractSubscription<Real32>(interface, port_id) {};
@@ -741,7 +740,6 @@ public:
 };
 
 ReservedObject<NodeInfoReader> node_info_reader;
-ReservedObject<RegistersHandler<1>> registers_handler;
 ReservedObject<SpeedCommandSub> speed_cmd_sub;
 ReservedObject<DirectSpeedCommandSub> direct_speed_cmd_sub;
 ReservedObject<ConfigSub> config_sub;
@@ -770,29 +768,6 @@ void setup_subscriptions() {
         uavcan_node_Version_1_0{1, 0},
         0
     );
-    registers_handler.create(
-        std::array<RegisterDefinition, 1>{{
-            {
-                "motor.is_on",
-                [](
-                    const uavcan_register_Value_1_0&,
-                    uavcan_register_Value_1_0& v_out,
-                    RegisterAccessResponse& response
-                ){
-                    // Read-only: the enable state is owned by the debug serial
-                    // channel (`E0`/`E1`), so a write here is not applied and
-                    // the register reports itself immutable. A read just
-                    // reports the current state.
-                    response.persistent = false;
-                    response._mutable = false;
-                    v_out._tag_ = 3;
-                    v_out.bit.value.bitpacked[0] = motor->is_on();
-                    v_out.bit.value.count = 1;
-                }
-            }
-        }},
-        cyphal_interface
-    );
 
     // One extended-ID acceptance filter per RX subscription. Cyphal uses
     // extended IDs and the global filter rejects everything unmatched, so a
@@ -801,7 +776,6 @@ void setup_subscriptions() {
     // G4 hardware max is 8).
     const CanardFilter rx_filters[] = {
         node_info_reader->make_filter(node_id),
-        registers_handler->make_filter(node_id),
         direct_speed_cmd_sub->make_filter(node_id),
         speed_cmd_sub->make_filter(node_id),
         config_sub->make_filter(node_id),

@@ -152,7 +152,7 @@ measurement is not PWM-synchronised; the current LPF
 phases with live voltage while this firmware parks the bridge during init.
 The phase mapping and polarities are compile-time bench knowledge instead:
 `VB_SIMPLEFOC_CURRENT_SIGN_A/B/C` (backend defines, default `+1`). Bench
-procedure for a new module: lift the wheel, `E1`, apply a small direct voltage
+procedure for a new module: lift the wheel, apply a small direct voltage
 (`Q0.5`) and read `S ... i=` — the reported q-current must follow the sign of
 the applied voltage and settle near zero at zero volts. A wrong sign makes the
 wheel hum against itself (the current PID saturates at the voltage limit);
@@ -173,7 +173,7 @@ Three layers, so no command source can step the bridge:
   reach the velocity PID;
 - the velocity PID's output (the q-current set-point) is slewed by
   `PID_velocity.output_ramp` (`simplefoc_torque_ramp_a_s`, 50 A/s), so the
-  torque builds over ~160 ms to the current limit and a PID reset (enable, mode
+  torque builds over ~160 ms to the current limit and a PID reset (re-arm, mode
   switch) restarts the ramp from zero;
 - the open-loop voltage channel slews its applied voltage
   (`simplefoc_voltage_ramp_v_s`, 20 V/s) in `update()`; a zero command

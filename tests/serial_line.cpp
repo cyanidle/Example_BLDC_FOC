@@ -54,23 +54,27 @@ struct FakeMotor : MotorBackend {
     float velocity = 0.0f;
     float angle = 0.0f;
     MotorFault fault = MotorFault::NONE;
-    bool enabled = false;
     float target = 0.0f;
     float voltage = 0.0f;
     float current_a = NAN;
     int regulator_resets = 0;
     int calibrate_calls = 0;
     bool calibrated = false;
+    bool calibrate_ok = true;
+    int stop_calls = 0;
+    int start_calls = 0;
+    bool fail_stop = false;
 
     const char* name() const override { return "fake"; }
     HAL_StatusTypeDef init() override { return HAL_OK; }
-    HAL_StatusTypeDef start() override { return HAL_OK; }
-    HAL_StatusTypeDef stop() override { return HAL_OK; }
-    HAL_StatusTypeDef set_state(bool state) override {
-        enabled = state;
+    HAL_StatusTypeDef start() override {
+        start_calls += 1;
         return HAL_OK;
     }
-    bool is_on() const override { return enabled; }
+    HAL_StatusTypeDef stop() override {
+        stop_calls += 1;
+        return fail_stop ? HAL_ERROR : HAL_OK;
+    }
     void update() override {}
     void run_speed_loop(float) override {}
     void set_velocity_pid(const PIDConfig&) override {}
@@ -80,8 +84,8 @@ struct FakeMotor : MotorBackend {
     float get_torque_current() override { return current_a; }
     bool auto_calibrate() override {
         calibrate_calls += 1;
-        calibrated = enabled;
-        return enabled;
+        calibrated = calibrate_ok;
+        return calibrate_ok;
     }
 
     // The ceiling is a protected façade hook the real backends drive from their
@@ -216,14 +220,36 @@ void test_voltage_speed_exclusivity(FakeMotor& motor) {
     CHECK(motor.regulator_resets == resets);
 }
 
-void test_enable(FakeMotor& motor) {
-    send(motor, "E1\n");
-    CHECK(take_tx() == "E=1\r\n");
-    CHECK(motor.enabled);
+// `Z` is the reset: zero set-points both ways plus the stop/start pulse that
+// clears a latched gate-driver fault. The reply carries the pulse's verdict.
+void test_reset(FakeMotor& motor) {
+    send(motor, "T0.6\n");
+    settle(motor);
+    take_tx();
+    const int resets_before = motor.regulator_resets;
+    send(motor, "Z\n");
+    CHECK(take_tx() == "Z=1\r\n");
+    CHECK(motor.target == 0.0f);
+    CHECK(motor.get_applied_speed_target() == 0.0f);
+    CHECK(motor.voltage == 0.0f);
+    CHECK(motor.regulator_resets == resets_before + 1);
+    CHECK(motor.stop_calls == 1);
+    CHECK(motor.start_calls == 1);
 
-    send(motor, "E0\n");
-    CHECK(take_tx() == "E=0\r\n");
-    CHECK(!motor.enabled);
+    send(motor, "Q2\n");
+    take_tx();
+    CHECK(motor.voltage == 2.0f);
+    send(motor, "Z\n");
+    CHECK(take_tx() == "Z=1\r\n");
+    CHECK(motor.voltage == 0.0f);
+    CHECK(motor.target == 0.0f);
+    CHECK(motor.stop_calls == 2);
+    CHECK(motor.start_calls == 2);
+
+    motor.fail_stop = true;
+    send(motor, "Z\n");
+    CHECK(take_tx() == "Z=0\r\n");
+    motor.fail_stop = false;
 }
 
 void test_zero(FakeMotor& motor) {
@@ -257,7 +283,7 @@ void test_status(FakeMotor& motor) {
     settle(motor);
     take_tx();
     send(motor, "S\n");
-    CHECK(take_tx() == "S t=0.500 v=6.173 e=0 f=STALLED\r\n");
+    CHECK(take_tx() == "S t=0.500 v=6.173 f=STALLED\r\n");
     motor.fault = MotorFault::NONE;
 }
 
@@ -267,38 +293,35 @@ void test_status_current(FakeMotor& motor) {
     motor.velocity = 6.0f;
     motor.current_a = 2.5f;
     send(motor, "S\n");
-    CHECK(take_tx() == "S t=0.500 v=6.000 e=0 f=NONE i=2.50\r\n");
+    CHECK(take_tx() == "S t=0.500 v=6.000 f=NONE i=2.50\r\n");
 
     motor.current_a = -0.125f;
     send(motor, "S\n");
-    CHECK(take_tx() == "S t=0.500 v=6.000 e=0 f=NONE i=-0.13\r\n");
+    CHECK(take_tx() == "S t=0.500 v=6.000 f=NONE i=-0.13\r\n");
 
     motor.current_a = NAN;
     motor.velocity = 0.0f;
     send(motor, "S\n");
-    CHECK(take_tx() == "S t=0.500 v=0.000 e=0 f=NONE\r\n");
+    CHECK(take_tx() == "S t=0.500 v=0.000 f=NONE\r\n");
 }
 
-// `A` runs the backend's calibration and reports its verdict; the FakeMotor
-// refuses while the driver is disabled, the way the SimpleFOC backend does.
+// `A` runs the backend's calibration and reports its verdict; a backend that
+// refuses (the SimpleFOC one does while the bridge is fault-parked) answers 0.
 void test_auto_calibrate(FakeMotor& motor) {
     send(motor, "A\n");
-    CHECK(take_tx() == "A=0\r\n");
+    CHECK(take_tx() == "A=1\r\n");
     CHECK(motor.calibrate_calls == 1);
-    CHECK(!motor.calibrated);
+    CHECK(motor.calibrated);
 
     send(motor, "A1\n");
     CHECK(take_tx() == "ERR A1\r\n");
 
-    send(motor, "E1\n");
-    take_tx();
+    motor.calibrate_ok = false;
     send(motor, "A\n");
-    CHECK(take_tx() == "A=1\r\n");
+    CHECK(take_tx() == "A=0\r\n");
     CHECK(motor.calibrate_calls == 2);
-    CHECK(motor.calibrated);
-
-    send(motor, "E0\n");
-    take_tx();
+    CHECK(!motor.calibrated);
+    motor.calibrate_ok = true;
 }
 
 // '#' diagnostics are mirrored on USART1 (PC4): boot trace, echo and debug
@@ -673,7 +696,7 @@ int main() {
 
     test_setpoints(motor);
     test_voltage_speed_exclusivity(motor);
-    test_enable(motor);
+    test_reset(motor);
     test_zero(motor);
     test_status(motor);
     test_status_current(motor);

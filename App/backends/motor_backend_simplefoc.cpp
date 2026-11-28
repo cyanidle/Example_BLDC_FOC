@@ -41,7 +41,7 @@
 // inverted. The d/q regulators close over these signs: with a wrong one the
 // measured q-current moves against the set-point, the current PID saturates at
 // the voltage limit and the wheel hums instead of turning. Bench check: lift
-// the wheel, E1, command a small direct voltage (Q0.5) and read `S ... i=`:
+// the wheel, command a small direct voltage (Q0.5) and read `S ... i=`:
 // the reported q-current must have the same sign as the applied voltage, and
 // `i` must settle near zero at zero voltage. Flip the sign of whichever phase
 // disagrees; the zero electrical angle above is only valid for one polarity
@@ -341,8 +341,8 @@ private:
     float coast_current_a = 0.0f;
     MotorFault fault = MotorFault::NONE;
     // Set while the current guard holds the bridge parked. The trip is latched
-    // (`E0` clears it) so the operator sees why the wheel stopped, and the
-    // zero-command re-arm is what pulses the driver back on.
+    // so the operator sees why the wheel stopped, and the zero-command re-arm
+    // is what pulses the driver back on.
     bool guard_parked = false;
     // Wheel rate above which clearing the d/q regulator state would drop the
     // voltage that holds the back-EMF, wheel rad/s. Derived from the drive's
@@ -713,8 +713,9 @@ public:
         serial_line_debug("simplefoc start: current c (A)", inverter.get_C());
         driver.setPwm(0.0f, 0.0f, 0.0f);
         // The pulse train clears a latched gate-driver fault, so it also runs
-        // when the motor was left enabled by an earlier `E1` (a faulted driver
-        // keeps its own outputs off, the backend's enabled flag does not).
+        // when the motor was left enabled by an earlier reset (a faulted
+        // driver keeps its own outputs off, the backend's enabled flag does
+        // not).
         for (int i = 0; i < 3; ++i) {
             HAL_GPIO_WritePin(DRV_ENABLE_GPIO_Port, DRV_ENABLE_Pin, GPIO_PIN_RESET);
             HAL_Delay(10);
@@ -733,18 +734,10 @@ public:
         driver_fault_resume = false;
         motor.disable();
         HAL_GPIO_WritePin(DRV_ENABLE_GPIO_Port, DRV_ENABLE_Pin, GPIO_PIN_RESET);
-        // An explicit `E0` outranks the guard's re-arm: the operator parked the
-        // bridge, so a zero command must not pulse it back on.
+        // reset_driver() is the only caller and follows with start(): a stale
+        // guard latch must not keep the bridge parked through the re-arm.
         guard_parked = false;
         return HAL_OK;
-    }
-
-    HAL_StatusTypeDef set_state(bool state) override {
-        return state ? start() : stop();
-    }
-
-    bool is_on() const override {
-        return motor.enabled != 0;
     }
 
     void update() override {
@@ -889,7 +882,7 @@ public:
         // undervoltage — the supply collapsing under a transient) releases the
         // line by itself and the drive resumes after a short quiet period; a
         // latched one (VDS, GVDD/boot, thermal) holds the line low and needs
-        // `E1`, which pulses nSLEEP.
+        // the reset command, which pulses nSLEEP.
         if (driver_fault_asserted()) {
             if (!driver_fault_active) {
                 serial_line_debug("simplefoc: gate driver FAULT, bridge parked");
@@ -932,8 +925,8 @@ public:
 
         // "Send zero to rearm" (the six-step stall contract): the protection
         // latch clears once both channels command zero, and a bridge the guard
-        // parked is pulsed back on here (the enable state otherwise belongs to
-        // the serial `E` channel).
+        // parked is pulsed back on here (the bridge otherwise stays enabled —
+        // only the reset command re-arms it deliberately).
         if (guard.is_tripped() && voltage_target == 0.0f && speed_target == 0.0f) {
             guard.reset();
             trace_guard_counted = false;
@@ -986,7 +979,7 @@ public:
         // move() computes the set-points, loopFOC() realises them: run move
         // first, and only on this path — in speed mode move() runs from the
         // fixed 200 Hz slot instead. The ramp only advances while enabled, so
-        // a target commanded while parked applies as a soft start on E1.
+        // a target commanded while parked applies as a soft start on re-arm.
         if (coast_mode) {
             // Zero torque, still current-controlled: holding the q-current at
             // zero makes the current loops apply exactly the back-EMF, so the
@@ -1155,7 +1148,7 @@ public:
 
     bool auto_calibrate() override {
         if (!motor.enabled) {
-            serial_line_debug("simplefoc calibrate: driver disabled");
+            serial_line_debug("simplefoc calibrate: bridge parked");
             return false;
         }
         // Bench-only and blocking for a few seconds: characteriseMotor drives

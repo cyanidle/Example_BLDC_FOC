@@ -252,8 +252,6 @@ void send_boot_trace(MotorBackend& motor) {
     Line line;
     line_text(line, "# serial_line ready: motor=");
     line_text(line, motor.name());
-    line_text(line, " enabled=");
-    line_unsigned(line, motor.is_on() ? 1 : 0);
     line_text(line, " fault=");
     line_text(line, fault_name(motor.get_fault()));
     line_text(line, " target=");
@@ -270,15 +268,14 @@ void send_echo(const char* command) {
     line_finish(line);
 }
 
-void send_status(MotorBackend& motor) {    Line line;
+void send_status(MotorBackend& motor) {
+    Line line;
     line_text(line, "S t=");
     // Applied set-point (the ramp's output), wheel rad/s — the value the loop
     // is actually regulating, directly comparable with `v`.
     line_fixed(line, motor.get_applied_speed_target(), 3);
     line_text(line, " v=");
     line_fixed(line, motor.get_velocity(), 3);
-    line_text(line, " e=");
-    line_unsigned(line, motor.is_on() ? 1 : 0);
     line_text(line, " f=");
     line_text(line, fault_name(motor.get_fault()));
     // Only backends with a current measurement report it (SimpleFOC's d/q
@@ -347,8 +344,6 @@ void send_diagnostics(MotorBackend& motor) {
     line_signed(line, (long)diagnostics.hall_counts);
     line_text(line, " f=");
     line_unsigned(line, (unsigned long)motor.get_fault());
-    line_text(line, " e=");
-    line_unsigned(line, motor.is_on() ? 1u : 0u);
     line_finish(line);
 }
 
@@ -535,7 +530,7 @@ void send_help() {
     static const char* const help[] = {
         "# T<float>  target wheel speed, rad/s",
         "# Q<float>  open-loop voltage, V (debug only)",
-        "# E<0|1>    driver enable",
+        "# Z         zero set-points, clear a latched driver fault",
         "# X         zero both set-points",
         "# M<rate>   telemetry rate in Hz, 0 = off",
         "# S         status line",
@@ -619,17 +614,14 @@ void handle_command(const char* command, MotorBackend& motor) {
             line_fixed(line, value, 3);
             break;
         }
-        case 'E': {
-            unsigned long value = 0;
-            if (!parse_unsigned(argument, value) || value > 1) {
+        case 'Z':
+            if (*argument != '\0') {
                 send_error(command);
                 return;
             }
-            motor.set_state(value == 1);
-            line_text(line, "E=");
-            line_unsigned(line, motor.is_on() ? 1 : 0);
+            set_points.voltage_v = 0.0f;
+            line_text(line, motor.reset_driver() ? "Z=1" : "Z=0");
             break;
-        }
         case 'X':
             if (*argument != '\0') {
                 send_error(command);

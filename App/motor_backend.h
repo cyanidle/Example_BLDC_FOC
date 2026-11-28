@@ -40,7 +40,8 @@ enum class MotorFault: uint8_t {
     STALLED,
     OVERCURRENT,
     // The gate driver's own FAULT output is asserted: it has switched the
-    // bridge off by itself. Latched until the driver is re-armed (`E1`).
+    // bridge off by itself. Latched until the driver is re-armed (the reset
+    // command: serial `Z`, the CAN module command).
     DRIVER_FAULT,
 };
 
@@ -72,8 +73,17 @@ public:
     virtual HAL_StatusTypeDef init() = 0;
     virtual HAL_StatusTypeDef start() = 0;
     virtual HAL_StatusTypeDef stop() = 0;
-    virtual HAL_StatusTypeDef set_state(bool state) = 0;
-    virtual bool is_on() const = 0;
+
+    // Zero both set-points and re-arm the bridge. There is no enable command:
+    // the module runs enabled from boot and only a fault parks the bridge. The
+    // gate driver's latched fault clears solely through its enable pulse,
+    // which stop() + start() replays (the old E0->E1 sequence). True when the
+    // re-arm completed.
+    bool reset_driver() {
+        set_speed_target(0.0f);
+        set_voltage_point(0.0f);
+        return stop() == HAL_OK && start() == HAL_OK;
+    }
 
     virtual void update() = 0;
 
