@@ -15,6 +15,7 @@
 #include <uavcan/node/Health_1_0.h>
 #include <uavcan/si/unit/angle/Scalar_1_0.hpp>
 #include <uavcan/primitive/scalar/Real32_1_0.hpp>
+#include <uavcan/primitive/scalar/Integer32_1_0.hpp>
 #include <uavcan/primitive/array/Integer32_1_0.hpp>
 #include <uavcan/diagnostic/Record_1_1.hpp>
 
@@ -438,6 +439,7 @@ void loop_phase_timing(LoopPhase phase, micros_t& mark) {
 // libcxxcanard no longer provides TYPE_ALIAS: subscriptions take the raw DSDL
 // types directly (AbstractSubscription<uavcan_primitive_scalar_Real32_1_0>).
 using Real32 = uavcan_primitive_scalar_Real32_1_0;
+using Int32 = uavcan_primitive_scalar_Integer32_1_0;
 using Int32Array = uavcan_primitive_array_Integer32_1_0;
 using WheelAngle = uavcan_si_unit_angle_Scalar_1_0;
 static constexpr CanardPortID WHEEL_ANGLE_PORT = 7100;  // accumulated wheel angle since boot, rad
@@ -446,6 +448,13 @@ static constexpr CanardPortID SPEED_CMD_PORT = 4000;    // wheel speed command, 
 static constexpr CanardPortID DIRECT_SPEED_CMD_PORT = 4050;  // open-loop voltage command, V (debug only)
 static constexpr CanardPortID CONFIG_PORT = 4100;       // runtime config set / read request (see ConfigSub)
 static constexpr CanardPortID CONFIG_REPLY_PORT = 4150; // current config value reply (see ConfigSub)
+static constexpr CanardPortID COMMAND_PORT = 4200;      // module command (see CommandSub)
+static constexpr CanardPortID COMMAND_REPLY_PORT = 4250; // module command reply (see CommandSub)
+
+// Command codes for COMMAND_PORT, mirrored as MODULE_CMD_* in
+// mods/config_defs.lua (tests/config_defs.lua checks the two stay in step).
+static constexpr int32_t MODULE_CMD_CALIBRATE = 1;
+static constexpr int32_t MODULE_CMD_RESET = 2;
 
 // Apply a single decoded config value to the live parameters. Returns whether
 // the value was accepted; the serial channel answers ERR on a rejection, the
@@ -739,10 +748,46 @@ public:
     }
 };
 
+// Module commands that are more than a set-point: calibration and the driver
+// reset. One Integer32 whose value is the command code; the reply repeats the
+// code on COMMAND_REPLY_PORT, negated when the module refused (calibration
+// while the bridge is fault-parked, a reset the backend could not complete),
+// so the cart's tuner can surface the verdict. Unknown codes are dropped like
+// any other malformed message.
+class CommandSub: public AbstractSubscription<Int32> {
+public:
+    CommandSub(InterfacePtr interface, CanardPortID port_id): AbstractSubscription<Int32>(interface, port_id) {};
+    void handler(const Int32& msg, CanardRxTransfer*) override {
+        if (!motor) {
+            return;
+        }
+        bool ok = false;
+        switch (msg.value) {
+            case MODULE_CMD_CALIBRATE:
+                serial_line_debug("can module_cmd: calibrate");
+                ok = motor->auto_calibrate();
+                break;
+            case MODULE_CMD_RESET:
+                serial_line_debug("can module_cmd: reset");
+                ok = motor->reset_driver();
+                break;
+            default:
+                return;
+        }
+        Int32 reply = {};
+        reply.value = ok ? msg.value : -msg.value;
+        static CanardTransferID reply_transfer_id = 0;
+        get_interface()->send_msg<Int32>(
+            &reply, COMMAND_REPLY_PORT + get_node_id(), &reply_transfer_id
+        );
+    }
+};
+
 ReservedObject<NodeInfoReader> node_info_reader;
 ReservedObject<SpeedCommandSub> speed_cmd_sub;
 ReservedObject<DirectSpeedCommandSub> direct_speed_cmd_sub;
 ReservedObject<ConfigSub> config_sub;
+ReservedObject<CommandSub> command_sub;
 
 void setup_subscriptions() {
     HAL_FDCAN_ConfigGlobalFilter(
@@ -759,6 +804,7 @@ void setup_subscriptions() {
     speed_cmd_sub.create(cyphal_interface, SPEED_CMD_PORT + node_id);
     direct_speed_cmd_sub.create(cyphal_interface, DIRECT_SPEED_CMD_PORT + node_id);
     config_sub.create(cyphal_interface, CONFIG_PORT + node_id);
+    command_sub.create(cyphal_interface, COMMAND_PORT + node_id);
 
     node_info_reader.create(
         cyphal_interface,
@@ -779,6 +825,7 @@ void setup_subscriptions() {
         direct_speed_cmd_sub->make_filter(node_id),
         speed_cmd_sub->make_filter(node_id),
         config_sub->make_filter(node_id),
+        command_sub->make_filter(node_id),
     };
     static_assert(
         sizeof(rx_filters) / sizeof(rx_filters[0]) <= 8,

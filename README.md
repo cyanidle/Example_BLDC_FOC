@@ -44,6 +44,17 @@ reconfigure an existing one with the other value.
 The velocity-PID gains also arrive at run time on the CAN config topic and win
 over those defaults.
 
+## Module commands over Cyphal
+
+Beside the set-point topics the module takes commands that do more than move
+the wheel: port **4200 + node id** (`uavcan.primitive.scalar.Integer32`)
+carries the command code, and the module answers with the same code on
+**4250 + node id** — negated when it refused. Code 1 calibrates the motor
+(SimpleFOC R/L characterisation, the serial `A`), code 2 resets the driver
+(zeroed set-points plus the enable pulse that clears a latched gate-driver
+fault, the serial `Z`). The codes are `MODULE_CMD_*` in `App/app.cpp`, kept
+in step with `mods/config_defs.lua` by the repo tests.
+
 ## Hardware
 
 Wheel module of the 57BL95S15-230 class (24 V, 150 W, 8.7 A, 0.5 N*m,
@@ -161,7 +172,7 @@ the hardcoded zero electrical angle is only valid for one polarity set.
 
 The open-loop voltage channel (serial `Q` / Cyphal 4050) deliberately leaves
 current mode — its number stays volts. The status line reports the measured
-q-current as an extra ` i=<A>` field (`S t=... v=... e=... f=... i=...`),
+q-current as an extra ` i=<A>` field (`S t=... v=... f=... i=...`),
 which is how the sign check above is observed.
 
 #### Soft start
