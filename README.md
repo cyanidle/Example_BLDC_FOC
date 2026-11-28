@@ -12,14 +12,17 @@
 
 All three sit behind one interface, `App/motor_backend.h` (`MotorBackend`), and
 `App/app.cpp` is implementation-agnostic: it forwards the two CAN command topics
-to `set_voltage_point()` / `set_speed_target_normalized()` (speed commands are
--1..1 of the module's full-scale wheel speed, config id 16), calls `update()`
+to `set_speed_target()` (wheel rad/s) / `set_voltage_point()` (open-loop volts,
+bench debug only), calls `update()`
 every loop iteration, runs the speed loop from the fixed 200 Hz slot, and
-reports velocity / accumulated wheel travel / faults identically. `make_motor_backend()`
+reports velocity / accumulated wheel angle / faults identically. `make_motor_backend()`
 is defined by the single backend translation unit CMake compiles in.
 
-Speed, travel and every command source speak wheel units (m/s, m); the m/s <-> wheel rad/s
-conversion and the wheel radius itself live in the façade — the unit contract is at the
+Speed is wheel angular velocity (rad/s) on this interface and everywhere past
+it; travel is the accumulated wheel angle in rad. The wheel geometry lives
+OUTSIDE the module — the cart knows the wheel radius, computes in linear speed
+and converts to wheel rad/s right before it commands a module — so no backend,
+config id or command topic ever sees a radius. The unit contract is at the
 top of `App/motor_backend.h`.
 
 ```sh
@@ -38,8 +41,8 @@ reconfigure an existing one with the other value.
 
 `App/motor_tuning.h` holds the bench-tunable constants of the compiled backend
 (FOC current regulators, speed observer, SimpleFOC filters and voltage caps).
-The wheel radius and the velocity-PID gains also arrive at run time on the CAN
-config topic and win over those defaults.
+The velocity-PID gains also arrive at run time on the CAN config topic and win
+over those defaults.
 
 ## Hardware
 
@@ -166,7 +169,8 @@ which is how the sign check above is observed.
 Three layers, so no command source can step the bridge:
 
 - speed commands are ramped by the `MotorBackend` façade
-  (`apply_speed_ramp`, 0.75 m/s²) before they reach the velocity PID;
+  (`apply_speed_ramp`, config id 13, compiled default 5 rad/s²) before they
+  reach the velocity PID;
 - the velocity PID's output (the q-current set-point) is slewed by
   `PID_velocity.output_ramp` (`simplefoc_torque_ramp_a_s`, 50 A/s), so the
   torque builds over ~160 ms to the current limit and a PID reset (enable, mode
@@ -184,7 +188,7 @@ Three layers, so no command source can step the bridge:
 
 ## CAN config coverage
 
-`CFG_WHEEL_DIAMETER` (id 0) and the velocity gains `CFG_PID_KP/KI/KD` (1-3) reach
+The velocity gains `CFG_PID_KP/KI/KD` (ids 1-3) reach
 all three backends; the gain units follow the backend's regulator output
 (V per rad/s for six-step, A per rad/s for the FOC backends — a wheel tuned on
 one backend needs its gains re-scaled when reflashed to another).
@@ -200,7 +204,7 @@ current (six-step and SimpleFOC both read the module's 3-shunt front end), the
 stall part only to SimpleFOC — the six-step hall-progress watchdog owns stalls
 and would be pre-empted by the guard's shorter window. A stall window of 0
 disables the stall check. All of them are EEPROM-persisted (config record
-version 3; older records are rejected and fall back to the compiled defaults).
+version 6; older records are rejected and fall back to the compiled defaults).
 
 ## Six-step startup/stall recovery
 
@@ -228,8 +232,8 @@ for 25 ms or 10 A for 250 ms parks the bridge with an OVERCURRENT fault,
 rearmed by a zero command like the stall fault. The guard's stall timer is
 forced off here — the kick recovery above needs its full window.
 
-This fits the repository's `test.lua`: it streams direct voltage at 10 Hz and
-alternates one-second `+4 V`, zero, `-4 V`, zero phases. Each zero phase rearms the
+This fits the repository's `test.lua`: it streams speed commands at 10 Hz and
+alternates one-second `+1.2 rad/s`, zero, `-1.2 rad/s`, zero phases. Each zero phase rearms the
 next attempt. The 200 ms threshold is a bring-up setting, not a tuned crawling
 speed controller: legitimate Hall intervals longer than it can trigger kicks.
 The constants are in `six_step_controller.h` in libvoltbro.
@@ -254,7 +258,8 @@ voltage); the diagnostic text is prefixed with the backend name.
 The host tests compile the actual Hall decoder and six-step controller against
 a small fake HAL, exercising all sectors/directions, missed/duplicate edges,
 bounded kicks, successful recovery, Hall chatter, invalid inputs, zero/disable
-rearming, timer wrap, and the `test.lua` pulse sequence. The serial-line test
+rearming, timer wrap, and the `test.lua` command cadence (modeled with
+direct-voltage pulses of the same 10 Hz / one-second shape). The serial-line test
 also covers the `S` status line, including the optional ` i=<A>` current field
 backends with current measurement append. They do not model motor torque,
 gate-driver timing, or prove that a physical motor will start. The

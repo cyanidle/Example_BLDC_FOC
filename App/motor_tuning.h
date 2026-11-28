@@ -14,9 +14,9 @@
 namespace motor_tuning {
 
 // Wheel speed set-point ramp the façade starts with, wheel rad/s² (config
-// id 13 overrides it). Same working point as the old 0.75 m/s² at the cart's
-// 0.16 m wheel radius; the bench notes in CLAUDE.md cap the useful band well
-// under this.
+// id 13 overrides it). Same working point as the old 0.75 m/s² default at
+// the module's then-configured 0.16 m wheel radius; the bench notes in
+// AGENTS.md cap the useful band well under this.
 constexpr float default_speed_ramp_rad_s2 = 5.0f;
 
 // The PID output unit follows the backend: the six-step loop produces a
