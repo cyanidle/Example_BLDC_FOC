@@ -581,10 +581,8 @@ public:
         TIM_HandleTypeDef*,
         BaseInverter& inverter_,
         HallSensor& hall,
-        const PIDConfig& pid_config,
-        float wheel_radius_m
+        const PIDConfig& pid_config
     ):
-        MotorBackend(wheel_radius_m),
         halls(hall),
         sensor(hall),
         inverter(inverter_),
@@ -646,15 +644,15 @@ public:
         motor.foc_modulation = FOCModulationType::SinePWM;
         motor.voltage_limit = modulation_limit(driver.voltage_limit);
         voltage_ceiling_v = motor.voltage_limit;
-        // The ceiling is reported here as well as in update(), so the boot
-        // default of the normalized full-scale speed is the speed this rail can
-        // regulate (app.cpp reads it right after init()).
+        // Report the ceiling from init() as well as from update(), so a
+        // command issued before the first update() pass is already bounded
+        // by what this rail can regulate.
         set_speed_ceiling(
             motor_limits::reachable_wheel_rate(
                 motor.voltage_limit,
                 emf_per_wheel_rad_s,
                 tuning::simplefoc_current_loop_v_floor
-            ) * wheel_radius()
+            )
         );
         motor.current_limit = tuning::simplefoc_current_limit_a;
         motor.velocity_limit = tuning::simplefoc_max_shaft_velocity_rad_s;
@@ -813,7 +811,7 @@ public:
                     motor.voltage_limit,
                     emf_per_wheel_rad_s,
                     tuning::simplefoc_current_loop_v_floor
-                ) * wheel_radius()
+                )
             );
             // The bus rail is the only supply-current proxy this board has.
             // Braking pushes energy back into it and the bench supply neither
@@ -1062,7 +1060,7 @@ public:
         const bool clamped = is_target_clamped();
         if (clamped && !clamp_logged) {
             ++target_clamp_count;
-            serial_line_debug("simplefoc: target clamped, ceiling (m/s)", get_speed_ceiling());
+            serial_line_debug("simplefoc: target clamped, ceiling (rad/s)", get_speed_ceiling());
         }
         clamp_logged = clamped;
 
@@ -1095,46 +1093,6 @@ public:
     // backend; the velocity path works through the q-current set-point instead.
     float get_voltage_point() const override {
         return speed_mode ? 0.0f : std::fabs(voltage_applied);
-    }
-
-    void set_voltage_point(float volts) override {
-        speed_mode = false;
-        motor.controller = MotionControlType::torque;
-        if (volts == 0.0f) {
-            // A zero open-loop command (`X`, `Q0`) is the operator stop: coast
-            // through the current loop rather than holding 0 V, which would
-            // short the windings against their back-EMF (~15 A at 0.3 m/s).
-            voltage_target = 0.0f;
-            voltage_applied = 0.0f;
-            motor.torque_controller = TorqueControlType::foc_current;
-            if (!coast_mode) {
-                coast_mode = true;
-                ++coast_entry_count;
-                coast_current_a = motor.enabled ? motor.current.q : 0.0f;
-            }
-            reset_torque_regulators();
-            return;
-        }
-        coast_mode = false;
-        // The open-loop channel is volts, not amps: leave current mode, or the
-        // number would be applied as a q-current set-point.
-        motor.torque_controller = TorqueControlType::voltage;
-        if (!std::isfinite(volts)) {
-            // A malformed payload (Cyphal 4050 carries a raw float) would park
-            // the ramp: a NaN target survives ramp_towards and freezes the
-            // bridge at the last applied voltage. Stop the channel and report
-            // the command, the same fault the six-step backend raises.
-            voltage_applied = 0.0f;
-            voltage_target = 0.0f;
-            reset_torque_regulators();
-            fault = MotorFault::INVALID_COMMAND;
-            return;
-        }
-        // Ramp from whatever the loop is applying now, so the switch itself is
-        // seamless.
-        voltage_applied = motor.enabled ? motor.voltage.q : 0.0f;
-        voltage_target = volts;
-        reset_torque_regulators();
     }
 
     void run_speed_loop(float) override {
@@ -1250,7 +1208,7 @@ public:
     }
 
     bool get_diagnostics(MotorDiagnostics& out) override {
-        out.speed_target_m_s = get_applied_speed_target();
+        out.speed_target_rad_s = get_applied_speed_target();
         out.q_current_setpoint_a = speed_mode ? motor.current_sp : 0.0f;
         if (motor.enabled) {
             // The regulators close over the filtered d/q currents, so those are
@@ -1271,6 +1229,54 @@ public:
     }
 
 protected:
+    void apply_voltage_point(float volts) override {
+        speed_mode = false;
+        motor.controller = MotionControlType::torque;
+        if (volts == 0.0f) {
+            // A zero open-loop command (`X`, `Q0`, a speed command taking the
+            // bridge back) is the operator stop: coast through the current
+            // loop rather than holding 0 V, which would short the windings
+            // against their back-EMF (~15 A at 0.3 m/s).
+            voltage_target = 0.0f;
+            voltage_applied = 0.0f;
+            motor.torque_controller = TorqueControlType::foc_current;
+            if (!coast_mode) {
+                coast_mode = true;
+                ++coast_entry_count;
+                coast_current_a = motor.enabled ? motor.current.q : 0.0f;
+            }
+            reset_torque_regulators();
+            return;
+        }
+        coast_mode = false;
+        // The open-loop channel is volts, not amps: leave current mode, or the
+        // number would be applied as a q-current set-point.
+        motor.torque_controller = TorqueControlType::voltage;
+        if (!std::isfinite(volts)) {
+            // A malformed payload (Cyphal 4050 carries a raw float) would park
+            // the ramp: a NaN target survives ramp_towards and freezes the
+            // bridge at the last applied voltage. Stop the channel and report
+            // the command, the same fault the six-step backend raises.
+            voltage_applied = 0.0f;
+            voltage_target = 0.0f;
+            reset_torque_regulators();
+            fault = MotorFault::INVALID_COMMAND;
+            return;
+        }
+        // A target past the modulation ceiling cannot be applied undistorted,
+        // and the per-pass soft ceiling silently holds it there — so say so
+        // once per over-limit command instead of letting the wheel quietly
+        // under-run.
+        if (std::abs(volts) > motor.voltage_limit) {
+            serial_line_debug("simplefoc: open voltage clamped to (V)", motor.voltage_limit);
+        }
+        // Ramp from whatever the loop is applying now, so the switch itself is
+        // seamless.
+        voltage_applied = motor.enabled ? motor.voltage.q : 0.0f;
+        voltage_target = volts;
+        reset_torque_regulators();
+    }
+
     void set_wheel_speed_target(float wheel_rad_s) override {
         if (wheel_rad_s == 0.0f) {
             // A zero speed command is an operator stop, not a regulation
@@ -1342,8 +1348,7 @@ std::unique_ptr<MotorBackend> make_motor_backend(
     TIM_HandleTypeDef* htim,
     BaseInverter& inverter,
     HallSensor& hall,
-    const PIDConfig& velocity_pid,
-    float wheel_radius_m
+    const PIDConfig& velocity_pid
 ) {
     return std::make_unique<SimpleFocBackend>(
         runtime_config,
@@ -1351,7 +1356,6 @@ std::unique_ptr<MotorBackend> make_motor_backend(
         htim,
         inverter,
         hall,
-        velocity_pid,
-        wheel_radius_m
+        velocity_pid
     );
 }

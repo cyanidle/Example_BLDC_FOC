@@ -14,7 +14,7 @@
 
 #include <uavcan/node/Mode_1_0.h>
 #include <uavcan/node/Health_1_0.h>
-#include <uavcan/si/unit/length/Scalar_1_0.hpp>
+#include <uavcan/si/unit/angle/Scalar_1_0.hpp>
 #include <uavcan/primitive/scalar/Real32_1_0.hpp>
 #include <uavcan/primitive/array/Integer32_1_0.hpp>
 #include <uavcan/diagnostic/Record_1_1.hpp>
@@ -96,17 +96,9 @@ std::unique_ptr<MotorBackend> motor;
 
 /* ---- Runtime, CAN-tunable parameters (see ConfigSub / CONFIG_PORT below) ----
  * These have safe defaults so the node runs before any config message arrives;
- * the wheel master overwrites them at run time. */
-// Boot-time wheel radius, m (0.32 m wheel diameter, the cart's wheel) until the
-// config topic or a stored EEPROM value replaces it; the live radius lives in
-// the motor façade. Keep it in sync with config_defs.lua's wheel_diameter.
-constexpr float BOOT_WHEEL_RADIUS_M = 0.16f;
-
-// Boot-time full-scale speed of a normalized (-1..1) command, m/s, until the
-// backend reports what its rail can regulate and the EEPROM record overrides
-// it. One definition, shared with the façade (motor_tuning.h) and mirroring
-// mods/config_defs.lua's max_speed default.
-constexpr float BOOT_MAX_WHEEL_SPEED_M_S = motor_tuning::default_max_speed_m_s;
+ * the wheel master overwrites them at run time. Speeds on this node are wheel
+ * rad/s — the wheel geometry lives in the cart, which converts its own linear
+ * speeds to wheel rad/s before it commands a module. */
 
 // Default velocity-PID gains (see motor_tuning.h for the per-implementation
 // values). Overridden at run time by the config topic.
@@ -154,7 +146,6 @@ static float config_values[CFG_ID_COUNT];
 static float stored_values[CFG_ID_COUNT];
 
 static void init_config_defaults() {
-    config_values[CFG_WHEEL_DIAMETER] = BOOT_WHEEL_RADIUS_M * 2.0f;
     config_values[CFG_PID_KP] = velocity_pid_config.kp;
     config_values[CFG_PID_KI] = velocity_pid_config.ki;
     config_values[CFG_PID_KD] = velocity_pid_config.kd;
@@ -167,11 +158,10 @@ static void init_config_defaults() {
     config_values[CFG_STALL_SPEED] = guard_config.stall_velocity_rad_s;
     config_values[CFG_STALL_MS] = (float)guard_config.stall_ms;
     config_values[CFG_VEL_LPF] = motor_tuning::simplefoc_velocity_lpf_tf;
-    // Mirrors the MotorBackend façade's compiled speed-ramp default.
-    config_values[CFG_SPEED_RAMP] = 0.75f;
+    // Mirrors the MotorBackend façade's compiled speed-ramp default, rad/s².
+    config_values[CFG_SPEED_RAMP] = motor_tuning::default_speed_ramp_rad_s2;
     config_values[CFG_TORQUE_RAMP] = motor_tuning::simplefoc_torque_ramp_a_s;
     config_values[CFG_BRAKE_CURRENT] = motor_tuning::simplefoc_brake_current_a;
-    config_values[CFG_MAX_SPEED] = BOOT_MAX_WHEEL_SPEED_M_S;
 
     // Until a record says otherwise the compiled defaults are "what is stored":
     // the first edit that differs is what makes the record dirty.
@@ -199,11 +189,13 @@ static void init_config_defaults() {
  * The record is the config-values registry below (one float per ConfigId), so
  * a new id only has to join the enum and the apply switch. The version rejects
  * a record written with a different CFG_ID_COUNT or layout: version 3 and
- * earlier kept named fields, and version 4 lacks the normalized full-scale
- * speed (id 16), so both are rejected (the module falls back to its compiled
- * defaults — the values are re-tunable over the config topic). The
- * value units follow the flashed backend (V on six-step, A on the FOC builds),
- * so a wheel moved between backends needs its gains re-tuned, not re-read. */
+ * earlier kept named fields, version 4 lacks the normalized full-scale speed
+ * and version 5 still carries the wheel diameter and the full-scale speed
+ * (ids 0 and 16, retired with the rad/s command refactor), so all three are
+ * rejected (the module falls back to its compiled defaults — the values are
+ * re-tunable over the config topic). The value units follow the flashed
+ * backend (V on six-step, A on the FOC builds), so a wheel moved between
+ * backends needs its gains re-tuned, not re-read. */
 struct StoredWheelConfig {
     uint32_t magic;
     uint16_t version;
@@ -211,7 +203,7 @@ struct StoredWheelConfig {
     float values[CFG_ID_COUNT];
 };
 static constexpr uint32_t WHEEL_CONFIG_MAGIC = 0x314E4C47u;  // "GLN1"
-static constexpr uint16_t WHEEL_CONFIG_VERSION = 5;
+static constexpr uint16_t WHEEL_CONFIG_VERSION = 6;
 static constexpr uint16_t WHEEL_CONFIG_ADDRESS = 0;
 static constexpr millis_t CONFIG_SAVE_DEBOUNCE_MS = 1000;
 
@@ -247,9 +239,9 @@ static void service_config_persistence(millis_t now_ms) {
     static bool deferred_logged = false;
     if (motor) {
         const config_persist::DriveState state{
-            .speed_target_m_s = motor->get_speed_target(),
-            .applied_target_m_s = motor->get_applied_speed_target(),
-            .linear_velocity_m_s = motor->get_linear_velocity(),
+            .speed_target_rad_s = motor->get_speed_target(),
+            .applied_target_rad_s = motor->get_applied_speed_target(),
+            .wheel_rate_rad_s = motor->get_velocity(),
             .open_loop_voltage_v = motor->get_voltage_point(),
         };
         if (!config_persist::drive_idle(state)) {
@@ -339,22 +331,12 @@ void loop_phase_timing(LoopPhase phase, micros_t& mark) {
         &htim1,
         inverter,
         hall_sensor,
-        PIDConfig(velocity_pid_config),
-        BOOT_WHEEL_RADIUS_M
+        PIDConfig(velocity_pid_config)
     );
 
     serial_line_init();
     serial_line_debug("boot: motor init");
     HAL_IMPORTANT(motor->init())
-    // The speed this rail can regulate is the boot default for everything that
-    // speaks normalized commands; a stored record may ask for less, the live
-    // ceiling still bounds it (see apply_speed_ramp).
-    motor->set_max_speed(motor->get_speed_ceiling());
-    config_values[CFG_MAX_SPEED] = motor->get_max_speed();
-    // This is the value the module runs with until a record says otherwise, so
-    // it is what "already stored" means here: a GUI that reads C16 back and
-    // pushes the same number must not turn that into a write.
-    stored_values[CFG_MAX_SPEED] = config_values[CFG_MAX_SPEED];
     // The bridge comes up enabled: `motor.start()` pulses the driver's enable
     // line and leaves it asserted. The debug serial channel owns that state
     // (`E0`/`E1`) — no Cyphal command, config write or register access changes
@@ -457,13 +439,13 @@ void loop_phase_timing(LoopPhase phase, micros_t& mark) {
 // types directly (AbstractSubscription<uavcan_primitive_scalar_Real32_1_0>).
 using Real32 = uavcan_primitive_scalar_Real32_1_0;
 using Int32Array = uavcan_primitive_array_Integer32_1_0;
-using Travel = uavcan_si_unit_length_Scalar_1_0;
-static constexpr CanardPortID TRAVEL_PORT = 7100;     // accumulated wheel travel, m
-static constexpr CanardPortID VELOCITY_PORT = 7200;   // shaft angular velocity, rad/s
-static constexpr CanardPortID LINEAR_SPEED_PORT = 7300;  // wheel linear speed, m/s
-static constexpr CanardPortID SPEED_CMD_PORT = 4000;  // normalized wheel speed command, -1..1
-static constexpr CanardPortID DIRECT_SPEED_CMD_PORT = 4050;  // open-loop voltage command, V
-static constexpr CanardPortID CONFIG_PORT = 4100;     // runtime config (see ConfigSub)
+using WheelAngle = uavcan_si_unit_angle_Scalar_1_0;
+static constexpr CanardPortID WHEEL_ANGLE_PORT = 7100;  // accumulated wheel angle since boot, rad
+static constexpr CanardPortID VELOCITY_PORT = 7200;     // wheel angular velocity, rad/s
+static constexpr CanardPortID SPEED_CMD_PORT = 4000;    // wheel speed command, rad/s
+static constexpr CanardPortID DIRECT_SPEED_CMD_PORT = 4050;  // open-loop voltage command, V (debug only)
+static constexpr CanardPortID CONFIG_PORT = 4100;       // runtime config set / read request (see ConfigSub)
+static constexpr CanardPortID CONFIG_REPLY_PORT = 4150; // current config value reply (see ConfigSub)
 
 // Apply a single decoded config value to the live parameters. Returns whether
 // the value was accepted; the serial channel answers ERR on a rejection, the
@@ -471,15 +453,6 @@ static constexpr CanardPortID CONFIG_PORT = 4100;     // runtime config (see Con
 static bool apply_config_value(int32_t id, float value) {
     if (id < 0 || id >= CFG_ID_COUNT || !std::isfinite(value)) {
         return false;
-    }
-    if (id == CFG_WHEEL_DIAMETER) {
-        if (value <= 0.0f || !motor) {
-            return false;
-        }
-        motor->set_wheel_radius(value * 0.5f);
-        config_values[id] = value;
-        mark_config_changed();
-        return true;
     }
 
     if (id >= CFG_OC_PEAK_A && id <= CFG_STALL_MS) {
@@ -544,6 +517,7 @@ static bool apply_config_value(int32_t id, float value) {
             break;
         case CFG_SPEED_RAMP:
             // The façade asserts a positive ramp, so the range is checked here.
+            // Wheel rad/s².
             if (!(value > 0.0f) || value > 100.0f || !motor) {
                 return false;
             }
@@ -559,17 +533,8 @@ static bool apply_config_value(int32_t id, float value) {
                 return false;
             }
             break;
-        case CFG_MAX_SPEED:
-            // Full-scale speed of a normalized command: a non-positive value
-            // would make every command a stop, and past a few m/s a cart wheel
-            // is not a plausible configuration.
-            if (!motor || !(value > 0.0f) || value > 10.0f) {
-                return false;
-            }
-            motor->set_max_speed(value);
-            break;
         default:
-            return false;  // unknown id: ignore
+            return false;  // unknown or retired id: ignore
     }
     if (id >= CFG_PID_KP && id <= CFG_PID_I_LIMIT) {
         // Ki may have just changed, so the error-domain clamp is re-derived
@@ -655,36 +620,32 @@ void in_loop_reporting(millis_t current_t) {
     static millis_t report_time = 0;
     static const auto node_id = get_node_id();
     if ((current_t - report_time) >= (50)) {
-        // Absolute wheel travel since boot, m — the odometry input on the Pi.
-        // The raw Hall count wraps per revolution and is useless as a position.
-        Travel travel_msg = {};
-        travel_msg.meter = motor->get_travel();
-        static CanardTransferID travel_transfer_id = 0;
-        get_interface()->send_msg<Travel>(
-            &travel_msg, TRAVEL_PORT + node_id, &travel_transfer_id
+        // Absolute wheel angle since boot, rad — the odometry input on the
+        // Pi. The raw Hall count wraps per revolution and is useless as a
+        // position; the cart differences this value and scales it with its
+        // own wheel radius.
+        WheelAngle angle_msg = {};
+        angle_msg.radian = motor->get_wheel_angle();
+        static CanardTransferID angle_transfer_id = 0;
+        get_interface()->send_msg<WheelAngle>(
+            &angle_msg, WHEEL_ANGLE_PORT + node_id, &angle_transfer_id
         );
 
-        const float angular_velocity = motor->get_velocity();  // rad/s
-
+        // Wheel angular velocity, rad/s: the unit every speed command and
+        // every speed report on this node speaks.
         Real32 velocity_msg = {};
-        velocity_msg.value = angular_velocity;
+        velocity_msg.value = motor->get_velocity();
         static CanardTransferID velocity_transfer_id = 0;
         get_interface()->send_msg<Real32>(&velocity_msg, VELOCITY_PORT + node_id, &velocity_transfer_id);
-
-        Real32 speed_msg = {};
-        speed_msg.value = motor->get_linear_velocity();
-        static CanardTransferID speed_transfer_id = 0;
-        get_interface()->send_msg<Real32>(&speed_msg, LINEAR_SPEED_PORT + node_id, &speed_transfer_id);
 
         report_time = current_t;
     }
 }
 
-// Normalized target wheel speed command, -1..1 of the module's full-scale speed
-// (config id 16). Enters closed-loop speed regulation; the backend resets its
-// regulator when the mode changes so a stale integral from a previous set-point
-// does not kick the motor. It does not enable: the enable state belongs to the
-// debug serial channel.
+// Target wheel speed command, wheel rad/s. Enters closed-loop speed
+// regulation; the backend resets its regulator when the mode changes so a
+// stale integral from a previous set-point does not kick the motor. It does
+// not enable: the enable state belongs to the debug serial channel.
 class SpeedCommandSub: public AbstractSubscription<Real32> {
 public:
     SpeedCommandSub(InterfacePtr interface, CanardPortID port_id): AbstractSubscription<Real32>(interface, port_id) {};
@@ -693,12 +654,13 @@ public:
             return;
         }
         serial_line_debug("can speed_cmd", msg.value);
-        motor->set_speed_target_normalized(msg.value);
+        motor->set_speed_target(msg.value);
     }
 };
 
 // Direct open-loop voltage command, V. Leaves speed regulation and feeds the
-// voltage straight to the motor — for bring-up / tuning.
+// voltage straight to the motor. DEBUG ONLY — for bring-up and tuning through
+// the tuner/bench tools; no production drive path may use it.
 class DirectSpeedCommandSub: public AbstractSubscription<Real32> {
 public:
     DirectSpeedCommandSub(InterfacePtr interface, CanardPortID port_id): AbstractSubscription<Real32>(interface, port_id) {};
@@ -711,7 +673,38 @@ public:
     }
 };
 
-// Runtime configuration: one { id, numerator, denominator } triple per message.
+// Encode a config value the same way the sender does (mods/rational.lua:
+// 1e6 precision, reduced), so a reply is the same {id, num, den} triple the
+// set command carries and the sender can round-trip it. Saturates instead of
+// overflowing int32: no real config value is anywhere near the edge.
+static void config_value_rational(float value, int32_t& num, int32_t& den) {
+    const double scaled = (double)value * 1.0e6;
+    double rounded = (scaled >= 0.0) ? std::floor(scaled + 0.5) : std::ceil(scaled - 0.5);
+    const double int32_max = 2147483647.0;
+    if (rounded > int32_max) rounded = int32_max;
+    if (rounded < -int32_max - 1.0) rounded = -int32_max - 1.0;
+    int64_t n = (int64_t)rounded;
+    int64_t d = 1000000;
+    int64_t a = n < 0 ? -n : n;
+    int64_t b = d;
+    while (b != 0) {
+        const int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    if (a > 1) {
+        n /= a;
+        d /= a;
+    }
+    num = (int32_t)n;
+    den = (int32_t)d;
+}
+
+// Runtime configuration: one { id, numerator, denominator } triple per
+// message. A triple whose numerator is CFG_READ_REQUEST_NUM is a read request:
+// the live value of `id` is answered on CONFIG_REPLY_PORT as the same triple
+// shape, so the CAN tuner reads values back through the very command it uses
+// to write them.
 class ConfigSub: public AbstractSubscription<Int32Array> {
 public:
     ConfigSub(InterfacePtr interface, CanardPortID port_id): AbstractSubscription<Int32Array>(interface, port_id) {};
@@ -722,6 +715,24 @@ public:
         const int32_t id          = msg.value.elements[0];
         const int32_t numerator   = msg.value.elements[1];
         const int32_t denominator = msg.value.elements[2];
+        if (numerator == CFG_READ_REQUEST_NUM) {
+            if (id < 0 || id >= CFG_ID_COUNT) {
+                return;
+            }
+            Int32Array reply = {};
+            int32_t num = 0;
+            int32_t den = 1;
+            config_value_rational(config_values[id], num, den);
+            reply.value.elements[0] = id;
+            reply.value.elements[1] = num;
+            reply.value.elements[2] = den;
+            reply.value.count = 3;
+            static CanardTransferID reply_transfer_id = 0;
+            get_interface()->send_msg<Int32Array>(
+                &reply, CONFIG_REPLY_PORT + get_node_id(), &reply_transfer_id
+            );
+            return;
+        }
         if (denominator == 0) {
             return;
         }

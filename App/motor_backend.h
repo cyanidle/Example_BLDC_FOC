@@ -25,11 +25,12 @@
  *   simplefoc    vendored Arduino-FOC (SimpleFOC) BLDCMotor over our bridge
  *   voltbro-foc  libvoltbro FOC (CORDIC, current control, internal velocity loop)
  *
- * Speed is always wheel linear velocity on the outside of this class: the
- * façade converts m/s to wheel angular velocity (rad/s) with the wheel radius,
- * so a backend and its regulator only ever work in wheel rad/s and the radius
- * never has to be re-derived per implementation. Travel follows the same rule:
- * accumulated wheel linear distance in m.
+ * Speed is wheel angular velocity (rad/s) on this interface and everywhere
+ * past it. The wheel geometry lives OUTSIDE the module: the cart knows the
+ * wheel radius, computes in linear speed and converts to wheel rad/s right
+ * before it commands a module, so no backend, config id or command topic ever
+ * sees a radius. Travel is the same story: the module reports the accumulated
+ * wheel angle in radians and the cart turns it into metres.
  */
 enum class MotorFault: uint8_t {
     NONE,
@@ -44,10 +45,10 @@ enum class MotorFault: uint8_t {
 };
 
 // Loop internals for the serial diagnostics line (`V1`): one snapshot per
-// telemetry tick. Everything is in the loop's own units so the numbers can be
-// compared against the set-points the operator sent.
+// telemetry tick. Everything is in the loop's own units so the numbers can
+// be compared against the set-points the operator sent.
 struct MotorDiagnostics {
-    float speed_target_m_s = 0.0f;     // ramped speed set-point, m/s
+    float speed_target_rad_s = 0.0f;   // ramped speed set-point, wheel rad/s
     float q_current_setpoint_a = 0.0f; // velocity PID output (q-current demand)
     float q_current_a = 0.0f;          // filtered q (torque) current
     float d_current_a = 0.0f;          // filtered d current (should stay ~0)
@@ -63,9 +64,7 @@ struct MotorDiagnostics {
 
 class MotorBackend {
 public:
-    explicit MotorBackend(float wheel_radius_m): wheel_radius_m(wheel_radius_m) {
-        assert(wheel_radius_m > 0.0f);
-    }
+    MotorBackend() = default;
     virtual ~MotorBackend() = default;
 
     virtual const char* name() const = 0;
@@ -78,96 +77,67 @@ public:
 
     virtual void update() = 0;
 
-    virtual void set_voltage_point(float volts) = 0;
-
-    // Target wheel speed, m/s — the unit the backend works in. Command sources
-    // (serial `T`, the cart runtime) send a NORMALIZED -1..1 set-point through
-    // set_speed_target_normalized(); this form is for internal use (a stop, the
-    // tests) and supersedes a normalized command, so a later full-scale change
-    // cannot move a target that was given in m/s. The façade ramps the value it
-    // actually applies towards this one (see apply_speed_ramp), so a step
+    // Target wheel speed, wheel rad/s — the unit every command source uses
+    // (serial `T`, Cyphal 4000, the cart runtime). The façade ramps the value
+    // it actually applies towards this one (see apply_speed_ramp), so a step
     // command cannot ask for an acceleration the drive cannot deliver; the
-    // six-step stall watchdog reads such a jump as a stalled start.
-    void set_speed_target(float linear_m_s) {
-        normalized_target = std::numeric_limits<float>::quiet_NaN();
-        apply_target(linear_m_s);
-    }
-
-    // Normalized speed command, -1..1, scaled by the configured full-scale
-    // wheel speed (config id 16). This is the shape every command source uses:
-    // the module owns the m/s mapping (wheel radius, gearbox, EMF constant,
-    // modulation ceiling), so a source cannot command a speed the drive has no
-    // voltage to regulate. Out-of-range or non-finite commands are clamped.
-    void set_speed_target_normalized(float command) {
-        normalized_target = std::isfinite(command) ? std::clamp(command, -1.0f, 1.0f) : 0.0f;
-        apply_target(normalized_target * max_speed_m_s);
-    }
-
-    // Full-scale wheel speed the -1..1 commands map onto, m/s (config id 16).
-    // A normalized command is a fraction of this scale, so changing it while
-    // the drive runs moves the latched target with it — otherwise the operator
-    // lowers the full scale and nothing slows down until the source re-issues
-    // its command.
-    void set_max_speed(float m_s) {
-        if (!(std::isfinite(m_s) && m_s > 0.0f)) return;
-        max_speed_m_s = m_s;
-        if (std::isfinite(normalized_target)) {
-            apply_target(normalized_target * max_speed_m_s);
+    // six-step stall watchdog reads such a jump as a stalled start. A stop
+    // (zero) also parks the open-loop voltage channel: a stopped wheel is the
+    // one state nothing else may disturb. Non-finite commands are stops.
+    void set_speed_target(float wheel_rad_s) {
+        if (!std::isfinite(wheel_rad_s)) {
+            wheel_rad_s = 0.0f;
         }
+        apply_target(wheel_rad_s);
     }
 
-    float get_max_speed() const {
-        return max_speed_m_s;
+    // Ramp rate of the applied set-point, wheel rad/s² (config id 13).
+    void set_speed_ramp(float rad_s2) {
+        assert(rad_s2 > 0.0f);
+        speed_ramp_rad_s2 = rad_s2;
     }
 
-    // Ramp rate of the applied set-point, m/s².
-    void set_speed_ramp(float m_s2) {
-        assert(m_s2 > 0.0f);
-        speed_ramp_m_s2 = m_s2;
-    }
-
-    // Advance the applied set-point by at most `speed_ramp_m_s2 * dt_s` towards
-    // the commanded one. Call once per speed-loop period, before run_speed_loop.
+    // Advance the applied set-point by at most `speed_ramp_rad_s2 * dt_s`
+    // towards the commanded one. Call once per speed-loop period, before
+    // run_speed_loop.
     //
     // The commanded value is clamped to the ceiling the backend reports
-    // (get_speed_ceiling): past it the current loops have no voltage authority
-    // and the phase current is set by the back-EMF instead, which is how a
-    // high target used to end at the gate driver's own fault. A clamped target
-    // is visible through is_target_clamped().
+    // (get_speed_ceiling): past it the current loops have no voltage
+    // authority and the phase current is set by the back-EMF instead, which
+    // is how a high target used to end at the gate driver's own fault. The
+    // speed limit itself is the cart's business — it converts its own linear
+    // limit to wheel rad/s before sending. A clamped target is visible
+    // through is_target_clamped().
     void apply_speed_ramp(float dt_s) {
         if (!(dt_s > 0.0f)) return;
-        // The commanded value is held at the smaller of the configured
-        // full-scale speed and the live ceiling; the ceiling is what the drive
-        // can actually regulate, the configuration is what the operator asked
-        // for.
-        const float ceiling = std::min(speed_ceiling_m_s, max_speed_m_s);
-        const float target = std::clamp(speed_target_m_s, -ceiling, ceiling);
-        target_clamped = std::abs(target - speed_target_m_s) > 1.0e-6f;
-        const float step = speed_ramp_m_s2 * dt_s;
-        float applied = speed_applied_m_s;
+        const float target = std::clamp(speed_target_rad_s, -speed_ceiling_rad_s, speed_ceiling_rad_s);
+        target_clamped = std::abs(target - speed_target_rad_s) > 1.0e-6f;
+        const float step = speed_ramp_rad_s2 * dt_s;
+        float applied = speed_applied_rad_s;
         if (applied < target) applied = std::min(target, applied + step);
         else if (applied > target) applied = std::max(target, applied - step);
-        if (applied == speed_applied_m_s) return;
-        speed_applied_m_s = applied;
-        set_wheel_speed_target(applied / wheel_radius_m);
+        if (applied == speed_applied_rad_s) return;
+        speed_applied_rad_s = applied;
+        set_wheel_speed_target(applied);
     }
 
-    // Set-point the drive is actually regulating right now, m/s.
+    // Set-point the drive is actually regulating right now, wheel rad/s.
     float get_applied_speed_target() const {
-        return speed_applied_m_s;
+        return speed_applied_rad_s;
     }
 
-    // Set-point the caller last commanded, m/s (before the ceiling clamp).
+    // Set-point the caller last commanded, wheel rad/s (before the ceiling
+    // clamp).
     float get_speed_target() const {
-        return speed_target_m_s;
+        return speed_target_rad_s;
     }
 
-    // Largest wheel speed the backend can still regulate, m/s. The backend
-    // derives it from the live modulation ceiling and the drive's EMF constant
-    // and reports it here (SimpleFOC does it on every pass); infinite on a
-    // backend with no such model.
+    // Largest wheel speed the backend can still regulate, wheel rad/s. The
+    // backend derives it from the live modulation ceiling and the drive's EMF
+    // constant and reports it here (SimpleFOC does it on every pass);
+    // infinite on a backend with no such model.
     float get_speed_ceiling() const {
-        return speed_ceiling_m_s;
+        return speed_ceiling_rad_s;
     }
 
     // True while the commanded target is being held at that ceiling.
@@ -175,17 +145,19 @@ public:
         return target_clamped;
     }
 
-    // Radius the façade converts with, m.
-    float wheel_radius() const {
-        return wheel_radius_m;
-    }
-
-    // The wheel diameter arrives over the config topic; every m/s value on this
-    // interface is converted with this radius.
-    void set_wheel_radius(float radius_m) {
-        // Debug-only: the config path rejects a non-positive diameter.
-        assert(radius_m > 0.0f);
-        wheel_radius_m = radius_m;
+    // Open-loop phase voltage, V — the debug/bench channel (serial `Q`,
+    // Cyphal 4050). NOT a control path: production code must not drive a
+    // wheel with it, only the tuner and the bench scripts may. It takes the
+    // bridge from the speed loop — the latched speed target is cleared here,
+    // so the 200 Hz ramp cannot switch the drive back into speed mode a
+    // period later (which is what used to kill a `Q` within 5 ms of issuing
+    // it while a speed target was latched). A later speed command hands the
+    // bridge back through release_voltage().
+    void set_voltage_point(float volts) {
+        speed_target_rad_s = 0.0f;
+        speed_applied_rad_s = 0.0f;
+        voltage_active = std::isfinite(volts) && volts != 0.0f;
+        apply_voltage_point(volts);
     }
 
     virtual void run_speed_loop(float dt_s) = 0;
@@ -230,26 +202,10 @@ public:
     // Wheel angular velocity, rad/s.
     virtual float get_velocity() const = 0;
 
-    // Wheel (output shaft) angle, rad — accumulated since boot, signed.
+    // Wheel (output shaft) angle, rad — accumulated since boot, signed. The
+    // odometry input: the cart differences it per wheel and scales with its
+    // own wheel radius.
     virtual float get_wheel_angle() const = 0;
-
-    // Accumulated wheel travel, m (wheel angle * wheel radius), signed. A
-    // consumer integrates differences of it, so a runtime wheel-radius change
-    // rescales the whole history.
-    float get_travel() const {
-        return get_wheel_angle() * wheel_radius_m;
-    }
-
-    // Wheel linear velocity, m/s.
-    float get_linear_velocity() const {
-        return get_velocity() * wheel_radius_m;
-    }
-
-    // Radius the façade converts with, m — the config topic sets it and the
-    // EEPROM keeps the last value, so it is also reported back.
-    float get_wheel_radius() const {
-        return wheel_radius_m;
-    }
 
     // Open-loop voltage the backend is applying right now, V (magnitude; 0 on a
     // backend without the channel, and 0 while the speed loop owns the bridge).
@@ -299,11 +255,12 @@ protected:
         }
     };
 
-    // Backends report the largest wheel speed they can regulate here (SimpleFOC:
-    // motor_limits::reachable_wheel_rate of the live modulation ceiling). A
-    // non-finite or non-positive report leaves the drive uncompelled to stop.
-    void set_speed_ceiling(float m_s) {
-        speed_ceiling_m_s = (std::isfinite(m_s) && m_s > 0.0f) ? m_s : 0.0f;
+    // Backends report the largest wheel speed they can regulate here, wheel
+    // rad/s (SimpleFOC: motor_limits::reachable_wheel_rate of the live
+    // modulation ceiling). A non-finite or non-positive report stops the
+    // drive: every target clamps to it.
+    void set_speed_ceiling(float rad_s) {
+        speed_ceiling_rad_s = (std::isfinite(rad_s) && rad_s > 0.0f) ? rad_s : 0.0f;
     }
 
     // Wheel angular velocity set-point, rad/s, produced by the speed ramp.
@@ -311,43 +268,70 @@ protected:
     // Clear the regulator state of the running speed loop, if any.
     virtual void reset_speed_regulator() = 0;
 
-private:
-    // Single place both command forms go through, so the immediate-stop rule
-    // cannot be bypassed by one of them.
-    void apply_target(float linear_m_s) {
-        speed_target_m_s = linear_m_s;
-        if (linear_m_s == 0.0f) {
-            // A stop must not wait for the ramp. The regulator is cleared too:
-            // the loop is positional (its output is the voltage set-point), so
-            // an integral wound up while driving would push the wheel forward
-            // against the brake and the wheel would coast for seconds.
-            speed_applied_m_s = 0.0f;
-            set_wheel_speed_target(0.0f);
-            reset_speed_regulator();
-        }
+    // Drive the phases open-loop at `volts` (see set_voltage_point; debug and
+    // bench only). Zero volts coasts through the backend's own gentle-stop
+    // path. A non-finite value is reported by the backend (fault), not
+    // silently rounded.
+    virtual void apply_voltage_point(float volts) = 0;
+
+    // Park the open-loop voltage channel: called when a speed command takes
+    // the bridge back, and when a zero speed command stops the drive while a
+    // voltage is active. The default stops the channel the same way a
+    // `Q0`/`X` does, so the handoff inherits the operator-stop semantics
+    // (coast through the current loop on SimpleFOC, never an instant 0 V).
+    virtual void release_voltage() {
+        apply_voltage_point(0.0f);
     }
 
-    float wheel_radius_m;
-    float speed_target_m_s = 0.0f;   // commanded set-point, m/s
-    // Last normalized command, -1..1; NaN when the last command was given in
-    // m/s (then a full-scale change must not move it).
-    float normalized_target = std::numeric_limits<float>::quiet_NaN();
-    float speed_applied_m_s = 0.0f;  // ramped set-point handed to the backend
+private:
+    // Single place every speed command goes through, so the immediate-stop
+    // and channel-exclusivity rules cannot be bypassed.
+    void apply_target(float wheel_rad_s) {
+        speed_target_rad_s = wheel_rad_s;
+        if (wheel_rad_s != 0.0f) {
+            if (voltage_active) {
+                // A speed command takes the bridge back from the open-loop
+                // channel; the ramp then re-enters speed mode from zero.
+                voltage_active = false;
+                release_voltage();
+            }
+            return;
+        }
+        // A stop must not wait for the ramp. The regulator is cleared too:
+        // the loop is positional (its output is the voltage set-point), so
+        // an integral wound up while driving would push the wheel forward
+        // against the brake and the wheel would coast for seconds. A stop
+        // outranks the open-loop channel as well, so it parks an active
+        // voltage too — and once everything is already stopped it is a
+        // no-op, so an idle zero stream from a command source cannot reset
+        // a regulator that has nothing left to reset.
+        if (voltage_active) {
+            voltage_active = false;
+            release_voltage();
+        }
+        if (speed_applied_rad_s == 0.0f) {
+            return;
+        }
+        speed_applied_rad_s = 0.0f;
+        set_wheel_speed_target(0.0f);
+        reset_speed_regulator();
+    }
+
+    float speed_target_rad_s = 0.0f;  // commanded set-point, wheel rad/s
+    float speed_applied_rad_s = 0.0f; // ramped set-point handed to the backend
+    // True while the open-loop voltage channel owns the bridge: set by
+    // set_voltage_point, cleared by a speed command or a stop.
+    bool voltage_active = false;
     // Ceiling the backend reports (see get_speed_ceiling); the routed target is
     // clamped to it. Infinite until a backend says otherwise.
-    float speed_ceiling_m_s = std::numeric_limits<float>::infinity();
-    // Full-scale speed a normalized -1..1 command maps onto, m/s (config id 16).
-    // Starts from motor_tuning::default_max_speed_m_s, the same value app.cpp
-    // boots with; a module replaces it with the speed its own rail can regulate
-    // right after init, and the config topic/EEPROM can lower it further.
-    float max_speed_m_s = motor_tuning::default_max_speed_m_s;
+    float speed_ceiling_rad_s = std::numeric_limits<float>::infinity();
     bool target_clamped = false;
     // The slope is a compromise: the six-step watchdog needs Hall progress
     // within NO_PROGRESS_MS (500 ms) of a command and a friction-bound wheel
     // does not move at all from a 1 V step, while a steeper ramp lurches the
-    // cart. 0.75 m/s² still asks for 0.375 m/s of set-point at that deadline,
+    // cart. 5 rad/s² still asks for 2.5 rad/s of set-point at that deadline,
     // which saturates the demand on a stalled wheel.
-    float speed_ramp_m_s2 = 0.75f;
+    float speed_ramp_rad_s2 = motor_tuning::default_speed_ramp_rad_s2;
 };
 
 std::unique_ptr<MotorBackend> make_motor_backend(
@@ -356,6 +340,5 @@ std::unique_ptr<MotorBackend> make_motor_backend(
     TIM_HandleTypeDef* htim,
     BaseInverter& inverter,
     HallSensor& hall,
-    const PIDConfig& velocity_pid,
-    float wheel_radius_m
+    const PIDConfig& velocity_pid
 );

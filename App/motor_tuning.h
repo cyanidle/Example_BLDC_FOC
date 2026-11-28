@@ -8,16 +8,16 @@
 /*
  * Bench-tunable constants of the compiled backend (VB_MOTOR_IMPL), sized for the
  * 57BL95S15-230 wheel module: 24 V, 150 W, 8.7 A, 0.5 N*m, 4 pole pairs. The
- * wheel radius and the velocity PID gains also arrive over the CAN config topic
- * and override the defaults below.
+ * velocity PID gains also arrive over the CAN config topic and override the
+ * defaults below.
  */
 namespace motor_tuning {
 
-// Full-scale wheel speed a normalized -1..1 command maps onto (config id 16)
-// until the backend reports what its rail can regulate and the EEPROM record
-// overrides it. Mirrors mods/config_defs.lua's max_speed default; the façade
-// and app.cpp both start from this one value.
-constexpr float default_max_speed_m_s = 0.5f;
+// Wheel speed set-point ramp the façade starts with, wheel rad/s² (config
+// id 13 overrides it). Same working point as the old 0.75 m/s² at the cart's
+// 0.16 m wheel radius; the bench notes in CLAUDE.md cap the useful band well
+// under this.
+constexpr float default_speed_ramp_rad_s2 = 5.0f;
 
 // The PID output unit follows the backend: the six-step loop produces a
 // voltage set-point (V), the SimpleFOC and libvoltbro FOC loops a q-current (A).

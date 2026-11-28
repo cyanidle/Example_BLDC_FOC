@@ -14,12 +14,13 @@ using config_persist::DriveState;
 using config_persist::drive_idle;
 
 // An EEPROM record write stalls the app loop ~14 ms, so it may only run where
-// that costs nothing: no set-point, none applied, wheel not turning.
+// that costs nothing: no set-point, none applied, wheel not turning. Speeds
+// are wheel rad/s — the module's own units.
 static void test_stopped_drive_is_idle() {
     CHECK(drive_idle(DriveState{0.0f, 0.0f, 0.0f, 0.0f}));
     // A wheel that has just stopped but still reports a trickle of speed is not
     // idle yet: the stall would land during the tail of a deceleration.
-    CHECK(drive_idle(DriveState{0.0f, 0.0f, -0.009f, 0.0f}));
+    CHECK(drive_idle(DriveState{0.0f, 0.0f, -0.04f, 0.0f}));
     CHECK(!drive_idle(DriveState{0.0f, 0.0f, 0.05f, 0.0f}));
     CHECK(!drive_idle(DriveState{0.0f, 0.0f, -0.05f, 0.0f}));
     // A hair of command (a joystick just above its deadzone, a tiny `T`) must
@@ -33,7 +34,7 @@ static void test_running_drive_is_never_idle() {
     CHECK(!drive_idle(DriveState{0.0f, 0.2f, 0.0f, 0.0f}));
     CHECK(!drive_idle(DriveState{-0.2f, -0.2f, -0.2f, 0.0f}));
     // Ramping down towards zero is still running.
-    CHECK(!drive_idle(DriveState{0.0f, 0.01f, 0.01f, 0.0f}));
+    CHECK(!drive_idle(DriveState{0.0f, 0.06f, 0.06f, 0.0f}));
     // The open-loop channel: zero set-points and a wheel that has not started
     // turning yet are not enough, because the bridge is applying voltage.
     CHECK(!drive_idle(DriveState{0.0f, 0.0f, 0.0f, 2.8f}));

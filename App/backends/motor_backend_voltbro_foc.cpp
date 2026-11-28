@@ -28,10 +28,8 @@ public:
         TIM_HandleTypeDef* htim,
         BaseInverter& inverter,
         HallSensor& hall,
-        const PIDConfig& velocity_pid,
-        float wheel_radius_m
+        const PIDConfig& velocity_pid
     ):
-        MotorBackend(wheel_radius_m),
         motor(
             tuning::foc_period_s,
             FiltersConfig {
@@ -107,11 +105,6 @@ public:
             MotorFault::NONE : MotorFault::INVALID_SUPPLY;
     }
 
-    void set_voltage_point(float volts) override {
-        speed_mode = false;
-        motor.set_voltage_point(volts);
-    }
-
     void run_speed_loop(float) override {
         // The FOC regulates velocity inside update(), at its own control rate.
     }
@@ -133,6 +126,11 @@ public:
     }
 
 protected:
+    void apply_voltage_point(float volts) override {
+        speed_mode = false;
+        motor.set_voltage_point(volts);
+    }
+
     void set_wheel_speed_target(float wheel_rad_s) override {
         if (!speed_mode) {
             motor.reset_control_regulator();
@@ -154,8 +152,7 @@ std::unique_ptr<MotorBackend> make_motor_backend(
     TIM_HandleTypeDef* htim,
     BaseInverter& inverter,
     HallSensor& hall,
-    const PIDConfig& velocity_pid,
-    float wheel_radius_m
+    const PIDConfig& velocity_pid
 ) {
     return std::make_unique<VoltbroFocBackend>(
         runtime_config,
@@ -163,7 +160,6 @@ std::unique_ptr<MotorBackend> make_motor_backend(
         htim,
         inverter,
         hall,
-        velocity_pid,
-        wheel_radius_m
+        velocity_pid
     );
 }

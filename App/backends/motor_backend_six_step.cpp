@@ -46,10 +46,8 @@ public:
         TIM_HandleTypeDef* htim,
         BaseInverter& inverter,
         HallSensor& hall,
-        const PIDConfig& velocity_pid,
-        float wheel_radius_m
+        const PIDConfig& velocity_pid
     ):
-        MotorBackend(wheel_radius_m),
         motor(runtime_config, drive_info, htim, inverter, hall),
         speed(motor, PIDConfig(velocity_pid)),
         inverter(inverter)
@@ -120,12 +118,6 @@ public:
         }
     }
 
-    void set_voltage_point(float volts) override {
-        speed_mode = false;
-        voltage_command = volts;
-        motor.set_voltage_point(guard.is_tripped() ? 0.0f : volts);
-    }
-
     void run_speed_loop(float dt_s) override {
         if (speed_mode) {
             if (guard.is_tripped()) {
@@ -168,6 +160,12 @@ public:
     }
 
 protected:
+    void apply_voltage_point(float volts) override {
+        speed_mode = false;
+        voltage_command = volts;
+        motor.set_voltage_point(guard.is_tripped() ? 0.0f : volts);
+    }
+
     void set_wheel_speed_target(float wheel_rad_s) override {
         if (!speed_mode) {
             speed.reset();
@@ -190,8 +188,7 @@ std::unique_ptr<MotorBackend> make_motor_backend(
     TIM_HandleTypeDef* htim,
     BaseInverter& inverter,
     HallSensor& hall,
-    const PIDConfig& velocity_pid,
-    float wheel_radius_m
+    const PIDConfig& velocity_pid
 ) {
     return std::make_unique<SixStepBackend>(
         runtime_config,
@@ -199,7 +196,6 @@ std::unique_ptr<MotorBackend> make_motor_backend(
         htim,
         inverter,
         hall,
-        velocity_pid,
-        wheel_radius_m
+        velocity_pid
     );
 }

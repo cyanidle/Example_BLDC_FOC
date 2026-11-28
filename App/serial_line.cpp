@@ -257,10 +257,7 @@ void send_boot_trace(MotorBackend& motor) {
     line_text(line, " fault=");
     line_text(line, fault_name(motor.get_fault()));
     line_text(line, " target=");
-    line_fixed(line, motor.get_max_speed() > 0.0f ?
-        motor.get_speed_target() / motor.get_max_speed() : 0.0f, 3);
-    line_text(line, " max_m_s=");
-    line_fixed(line, motor.get_max_speed(), 3);
+    line_fixed(line, motor.get_speed_target(), 3);
     line_text(line, " voltage_v=");
     line_fixed(line, set_points.voltage_v, 3);
     line_finish(line);
@@ -275,10 +272,9 @@ void send_echo(const char* command) {
 
 void send_status(MotorBackend& motor) {    Line line;
     line_text(line, "S t=");
-    // Normalized command (the value sources send): the commanded m/s over the
-    // module's full-scale speed, whatever source issued it.
-    const float full_scale = motor.get_max_speed();
-    line_fixed(line, full_scale > 0.0f ? motor.get_speed_target() / full_scale : 0.0f, 3);
+    // Applied set-point (the ramp's output), wheel rad/s — the value the loop
+    // is actually regulating, directly comparable with `v`.
+    line_fixed(line, motor.get_applied_speed_target(), 3);
     line_text(line, " v=");
     line_fixed(line, motor.get_velocity(), 3);
     line_text(line, " e=");
@@ -308,7 +304,7 @@ void send_info(MotorBackend& motor) {
     Line line;
     line_text(line, "I cfg");
     static const ConfigId ids[] = {
-        CFG_WHEEL_DIAMETER, CFG_MAX_SPEED, CFG_PID_KP, CFG_PID_KI, CFG_PID_KD,
+        CFG_PID_KP, CFG_PID_KI, CFG_PID_KD,
     };
     for (const ConfigId id : ids) {
         float value = 0.0f;
@@ -330,7 +326,7 @@ void send_diagnostics(MotorBackend& motor) {
     }
     Line line;
     line_text(line, "D t=");
-    line_fixed(line, diagnostics.speed_target_m_s, 3);
+    line_fixed(line, diagnostics.speed_target_rad_s, 3);
     line_text(line, " v=");
     line_fixed(line, motor.get_velocity(), 3);
     line_text(line, " sp=");
@@ -537,8 +533,8 @@ void trace_service() {
 
 void send_help() {
     static const char* const help[] = {
-        "# T<float>  target wheel speed, -1..1 of the full-scale speed",
-        "# Q<float>  open-loop voltage, V",
+        "# T<float>  target wheel speed, rad/s",
+        "# Q<float>  open-loop voltage, V (debug only)",
         "# E<0|1>    driver enable",
         "# X         zero both set-points",
         "# M<rate>   telemetry rate in Hz, 0 = off",
@@ -546,9 +542,9 @@ void send_help() {
         "# I         firmware commit, backend and basic config",
         "# V<0|1>    loop diagnostics (D line) with every status line",
         "# L<float>  velocity feedback low-pass, s (config id 12, persisted)",
-        "# R<float>  wheel speed set-point ramp, m/s^2 (config id 13, persisted)",
+        "# R<float>  wheel speed set-point ramp, rad/s^2 (config id 13, persisted)",
         "# C<id>:<v> set a runtime config value (ids: see config_defs.lua)",
-        "# G<id>     read a runtime config value back (16 = full-scale m/s)",
+        "# G<id>     read a runtime config value back",
         "# K         stop/limit counters, one per mechanism (`# K1..K5 ...`)",
         "# W         dump the loop trace now (`# T ...` lines)",
         "# W<0|1>    arm the automatic trace dump (0/1)",
@@ -596,18 +592,17 @@ void handle_command(const char* command, MotorBackend& motor) {
 
     switch (command[0]) {
         case 'T': {
-            // Normalized -1..1 of the module's full-scale speed (config id 16):
-            // the module owns the m/s mapping, so a bench command cannot ask
-            // for a speed the drive has no voltage to regulate. Out-of-range
-            // values are clamped, not rejected (a slider at its end stops).
+            // Target wheel speed, rad/s: the wheel geometry lives in the cart,
+            // so a bench command is in the module's own unit. The façade's
+            // ramp clamps it to the live rail ceiling (and reports the clamp),
+            // so a bench command cannot ask for a speed the drive has no
+            // voltage to regulate.
             float value = 0.0f;
             if (!parse_float(argument, value)) {
                 send_error(command);
                 return;
             }
-            if (value > 1.0f) value = 1.0f;
-            else if (value < -1.0f) value = -1.0f;
-            motor.set_speed_target_normalized(value);
+            motor.set_speed_target(value);
             line_text(line, "T=");
             line_fixed(line, value, 3);
             break;
@@ -641,7 +636,7 @@ void handle_command(const char* command, MotorBackend& motor) {
                 return;
             }
             set_points.voltage_v = 0.0f;
-            motor.set_speed_target_normalized(0.0f);
+            motor.set_speed_target(0.0f);
             motor.set_voltage_point(0.0f);
             line_text(line, "OK");
             break;
@@ -700,6 +695,21 @@ void handle_command(const char* command, MotorBackend& motor) {
             if (!parse_unsigned(id_text, id) || !parse_float(colon + 1, value)) {
                 send_error(command);
                 return;
+            }
+            if (value == CFG_READ_REQUEST_VALUE) {
+                // The read-request magic: answer with the live value the same
+                // way `G` does, so the transport-agnostic tuner can read
+                // through its set command on either transport.
+                float current = 0.0f;
+                if (!app_get_config(static_cast<int32_t>(id), current)) {
+                    send_error(command);
+                    return;
+                }
+                line_text(line, "C");
+                line_unsigned(line, id);
+                line_text(line, "=");
+                line_fixed(line, current, 4);
+                break;
             }
             if (!app_apply_config(static_cast<int32_t>(id), value)) {
                 // An unknown id or a value the module rejected (wrong range,

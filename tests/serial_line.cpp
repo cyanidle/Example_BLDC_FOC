@@ -24,19 +24,12 @@ millis_t millis_32() {
 std::map<int32_t, float> config_store;
 bool config_apply_ok = true;
 
-// app.cpp applies the full-scale speed (id 16) to the façade; the stub does the
-// same, so the serial path can be tested end to end.
-MotorBackend* config_max_speed_motor = nullptr;
-
 bool app_apply_config(int32_t id, float value) {
     if (id < 0 || id >= CFG_ID_COUNT) return false;
+    if (id == 0) return false;  // retired id (was the wheel diameter)
     if (id == CFG_VEL_LPF && !(value >= 0.0f && value <= 1.0f)) return false;
     if (id == CFG_SPEED_RAMP && !(value > 0.0f && value <= 100.0f)) return false;
-    if (id == CFG_MAX_SPEED && !(value > 0.0f && value <= 10.0f)) return false;
     if (!config_apply_ok) return false;
-    if (id == CFG_MAX_SPEED && config_max_speed_motor) {
-        config_max_speed_motor->set_max_speed(value);
-    }
     config_store[id] = value;
     return true;
 }
@@ -57,16 +50,7 @@ bool app_get_config(int32_t id, float& value) {
 
 namespace {
 
-// The fake records the wheel rad/s the façade derives from the m/s command.
-constexpr float RADIUS_M = 0.05f;
-
-float wheel_rad_s(float linear_m_s) {
-    return linear_m_s / RADIUS_M;
-}
-
 struct FakeMotor : MotorBackend {
-    explicit FakeMotor(float wheel_radius_m = RADIUS_M): MotorBackend(wheel_radius_m) {}
-
     float velocity = 0.0f;
     float angle = 0.0f;
     MotorFault fault = MotorFault::NONE;
@@ -88,7 +72,6 @@ struct FakeMotor : MotorBackend {
     }
     bool is_on() const override { return enabled; }
     void update() override {}
-    void set_voltage_point(float volts) override { voltage = volts; }
     void run_speed_loop(float) override {}
     void set_velocity_pid(const PIDConfig&) override {}
     float get_velocity() const override { return velocity; }
@@ -103,11 +86,12 @@ struct FakeMotor : MotorBackend {
 
     // The ceiling is a protected façade hook the real backends drive from their
     // modulation limit; expose it so the test can exercise the clamp.
-    void set_ceiling(float m_s) { set_speed_ceiling(m_s); }
+    void set_ceiling(float rad_s) { set_speed_ceiling(rad_s); }
 
 protected:
     void set_wheel_speed_target(float target_rad_s) override { target = target_rad_s; }
     void reset_speed_regulator() override { regulator_resets += 1; }
+    void apply_voltage_point(float volts) override { voltage = volts; }
 };
 
 std::string take_tx() {
@@ -152,12 +136,13 @@ void send_slow(FakeMotor& motor, const std::string& text, size_t chunk) {
 }
 
 void test_setpoints(FakeMotor& motor) {
-    // T is normalized: 0.5 is half of the module's full-scale wheel speed
-    // (0.5 m/s by default, config id 16).
+    // T is wheel rad/s: the module's own unit, radius-free. The speed limit
+    // is the cart's business; the module clamps to its live rail ceiling in
+    // the ramp (see test_speed_path_is_sign_symmetric).
     send(motor, "T0.5\r\n");
     CHECK(take_tx() == "T=0.500\r\n");
     settle(motor);
-    CHECK(motor.target == wheel_rad_s(0.25f));
+    CHECK(std::abs(motor.target - 0.5f) < 1e-6f);
 
     send(motor, "Q2.25\n");
     CHECK(take_tx() == "Q=2.250\r\n");
@@ -166,88 +151,69 @@ void test_setpoints(FakeMotor& motor) {
     send(motor, "T-1\n");
     CHECK(take_tx() == "T=-1.000\r\n");
     settle(motor);
-    CHECK(motor.target == wheel_rad_s(-0.5f));
+    CHECK(std::abs(motor.target + 1.0f) < 1e-6f);
 
-    // Out of range is clamped to full scale, not rejected: a slider at its end
-    // must stop, not answer ERR in the middle of a drag.
+    // A magnitude past any ceiling is the ramp's business, not the parser's:
+    // the command itself is accepted and echoed.
     send(motor, "T12.3456\n");
-    CHECK(take_tx() == "T=1.000\r\n");
-    settle(motor);
-    CHECK(motor.target == wheel_rad_s(0.5f));
-    send(motor, "T-12.3456\n");
-    CHECK(take_tx() == "T=-1.000\r\n");
+    CHECK(take_tx() == "T=12.346\r\n");
 
-    // The full-scale speed is a config value and is read back like any other.
+    // The retired ids are gone: id 0 (wheel diameter) and id 16 (full-scale
+    // speed) answer ERR like any unknown id.
+    send(motor, "C0:0.32\n");
+    CHECK(take_tx() == "ERR C0:0.32\r\n");
     send(motor, "C16:0.4\n");
-    CHECK(take_tx() == "C16=0.400\r\n");
+    CHECK(take_tx() == "ERR C16:0.4\r\n");
     send(motor, "G16\n");
-    CHECK(take_tx() == "C16=0.4000\r\n");
-    send(motor, "C16\n");
-    CHECK(take_tx() == "ERR C16\r\n");
-    // A non-positive or silly full scale is rejected like any other bad value.
-    send(motor, "C16:0\n");
-    CHECK(take_tx() == "ERR C16:0\r\n");
+    CHECK(take_tx() == "ERR G16\r\n");
 }
 
-void test_full_scale_rescales_the_latched_target(FakeMotor& motor) {
-    // Command sources speak normalized (-1..1 of config id 16), so the physical
-    // target has to follow the full scale while the drive runs. Latched m/s at
-    // command time meant lowering the scale slowed nothing down until the
-    // source re-issued its command.
+// The open-loop voltage and the speed loop are exclusive owners of the
+// bridge. The original Q bug: with a speed target latched, the 200 Hz ramp
+// kept re-issuing the wheel target and switched the drive back into speed
+// mode within one period — a Q died within 5 ms. And a zero speed command
+// used to coast the bridge unconditionally, killing an active Q the same
+// way.
+void test_voltage_speed_exclusivity(FakeMotor& motor) {
     motor.set_speed_target(0.0f);
-    send(motor, "C16:0.5\n");
-    take_tx();
-    send(motor, "T0.4\n");
-    take_tx();
+    motor.set_speed_target(0.8f);
     settle(motor);
-    CHECK(std::abs(motor.get_speed_target() - 0.2f) < 1e-6f);
-    CHECK(std::abs(motor.target - wheel_rad_s(0.2f)) < 1e-4f);
+    CHECK(std::abs(motor.target - 0.8f) < 1e-6f);
 
-    send(motor, "C16:0.25\n");
-    CHECK(take_tx() == "C16=0.250\r\n");
-    CHECK(std::abs(motor.get_speed_target() - 0.1f) < 1e-6f);
-    settle(motor);
-    CHECK(std::abs(motor.target - wheel_rad_s(0.1f)) < 1e-4f);
-
-    // A command that was given in m/s is not tied to the full scale: the
-    // façade keeps it, and a stop stays a stop.
-    motor.set_speed_target(0.15f);
-    send(motor, "C16:0.5\n");
+    send(motor, "Q2\n");
     take_tx();
-    CHECK(std::abs(motor.get_speed_target() - 0.15f) < 1e-6f);
-
-    motor.set_speed_target(0.0f);
-    send(motor, "C16:0.25\n");
-    take_tx();
+    CHECK(motor.voltage == 2.0f);
     CHECK(motor.get_speed_target() == 0.0f);
+    CHECK(motor.get_applied_speed_target() == 0.0f);
+    // The ramp has no target to chase any more: the voltage keeps the bridge.
+    motor.apply_speed_ramp(0.1f);
+    motor.apply_speed_ramp(0.1f);
+    CHECK(motor.voltage == 2.0f);
+    CHECK(motor.target == 0.0f);
 
-    // Back to the compiled default, which the radius test below assumes.
-    send(motor, "C16:0.5\n");
+    // A nonzero speed command hands the bridge back: the voltage channel is
+    // released and the speed target ramps up from zero.
+    motor.set_speed_target(0.5f);
+    CHECK(motor.voltage == 0.0f);
+    motor.apply_speed_ramp(10.0f);
+    CHECK(std::abs(motor.get_applied_speed_target() - 0.5f) < 1e-6f);
+    CHECK(std::abs(motor.target - 0.5f) < 1e-6f);
+
+    // A zero speed command is a full stop: it parks an active voltage too.
+    send(motor, "Q-1.5\n");
     take_tx();
-    CHECK(std::abs(motor.get_max_speed() - 0.5f) < 1e-6f);
-}
-
-void test_speed_target_uses_wheel_radius(FakeMotor& motor) {
-    // Clear the applied set-point first: the ramp only re-derives the wheel
-    // rad/s when it actually moves, so a radius change on its own keeps the
-    // previous conversion (the radius is read at the ramp, not at the command).
+    CHECK(motor.voltage == -1.5f);
     motor.set_speed_target(0.0f);
-    motor.set_wheel_radius(0.1f);
-    send(motor, "T1\n");  // full scale of the default 0.5 m/s
-    CHECK(take_tx() == "T=1.000\r\n");
-    settle(motor);
-    CHECK(std::abs(motor.target - 5.0f) < 1e-4f);
+    CHECK(motor.voltage == 0.0f);
+    CHECK(motor.get_applied_speed_target() == 0.0f);
+    CHECK(motor.target == 0.0f);
 
-    motor.velocity = 10.0f;
-    CHECK(std::abs(motor.get_linear_velocity() - 1.0f) < 1e-4f);
-    motor.velocity = 0.0f;
-
+    // Once everything is stopped, a repeated zero is a no-op: an idle zero
+    // stream from a command source must not reset the regulator.
+    const int resets = motor.regulator_resets;
     motor.set_speed_target(0.0f);
-    motor.set_wheel_radius(RADIUS_M);
-    send(motor, "T0.5\n");
-    CHECK(take_tx() == "T=0.500\r\n");
-    settle(motor);
-    CHECK(motor.target == wheel_rad_s(0.25f));
+    motor.set_speed_target(0.0f);
+    CHECK(motor.regulator_resets == resets);
 }
 
 void test_enable(FakeMotor& motor) {
@@ -261,8 +227,10 @@ void test_enable(FakeMotor& motor) {
 }
 
 void test_zero(FakeMotor& motor) {
+    // A stop mid-ramp is immediate: the applied set-point zeroes and the
+    // regulator is cleared in the same call.
     send(motor, "T0.4\n");
-    send(motor, "Q3\n");
+    settle(motor);
     take_tx();
     const int resets_before = motor.regulator_resets;
     send(motor, "X\n");
@@ -270,12 +238,23 @@ void test_zero(FakeMotor& motor) {
     CHECK(motor.regulator_resets == resets_before + 1);
     CHECK(motor.target == 0.0f);
     CHECK(motor.voltage == 0.0f);
+
+    // X with the open-loop channel active parks it too (zero set-points both
+    // ways — that is what "zero both set-points" means).
+    send(motor, "Q3\n");
+    take_tx();
+    CHECK(motor.voltage == 3.0f);
+    send(motor, "X\n");
+    CHECK(take_tx() == "OK\r\n");
+    CHECK(motor.voltage == 0.0f);
+    CHECK(motor.target == 0.0f);
 }
 
 void test_status(FakeMotor& motor) {
     motor.velocity = 6.1734f;
     motor.fault = MotorFault::STALLED;
     send(motor, "T0.5\n");
+    settle(motor);
     take_tx();
     send(motor, "S\n");
     CHECK(take_tx() == "S t=0.500 v=6.173 e=0 f=STALLED\r\n");
@@ -389,15 +368,13 @@ void test_errors(FakeMotor& motor) {
 }
 
 void test_info(FakeMotor& motor) {
-    config_store[CFG_WHEEL_DIAMETER] = 0.32f;
-    config_store[CFG_MAX_SPEED] = 0.35f;
     config_store[CFG_PID_KP] = 1.0f;
     config_store[CFG_PID_KI] = 5.0f;
     config_store[CFG_PID_KD] = 0.0f;
     send(motor, "I\n");
     CHECK(take_tx() ==
         "I commit=host-test motor=fake\r\n"
-        "I cfg C0=0.3200 C16=0.3500 C1=1.0000 C2=5.0000 C3=0.0000\r\n");
+        "I cfg C1=1.0000 C2=5.0000 C3=0.0000\r\n");
     send(motor, "I1\n");
     CHECK(take_tx() == "ERR I1\r\n");
 }
@@ -440,7 +417,7 @@ void test_rx_overflow(FakeMotor& motor) {
     send(motor, "T0.8\n");
     CHECK(take_tx() == "T=0.800\r\n");
     settle(motor);
-    CHECK(motor.target == wheel_rad_s(0.4f));
+    CHECK(std::abs(motor.target - 0.8f) < 1e-6f);
 
     send(motor, "X\n");
     take_tx();
@@ -503,9 +480,7 @@ void test_config_command(FakeMotor& motor) {
     CHECK(std::abs(config_store[1] - 0.08f) < 1e-6f);
 
     send(motor, "C0:0.1\n");
-    CHECK(take_tx() == "C0=0.100\r\n");
-    CHECK(config_store.count(0) == 1);
-    CHECK(std::abs(config_store[0] - 0.1f) < 1e-6f);
+    CHECK(take_tx() == "ERR C0:0.1\r\n");
 
     send(motor, "C:\n");
     CHECK(take_tx() == "ERR C:\r\n");
@@ -536,6 +511,15 @@ void test_config_readback(FakeMotor& motor) {
     CHECK(take_tx() == "ERR G\r\n");
     send(motor, "Gx\n");
     CHECK(take_tx() == "ERR Gx\r\n");
+
+    // The read-request magic: `C` with the special value answers like `G` and
+    // stores nothing, so the transport-agnostic tuner can read through its
+    // set command on either transport.
+    send(motor, "C1:-999999\n");
+    CHECK(take_tx() == "C1=1.0000\r\n");
+    CHECK(std::abs(config_store[CFG_PID_KP] - 1.0f) < 1e-6f);
+    send(motor, "C99:-999999\n");
+    CHECK(take_tx() == "ERR C99:-999999\r\n");
 }
 
 // `L`/`R` are serial aliases of config ids 12/13: one storage, persisted, and
@@ -617,10 +601,9 @@ void test_speed_path_is_sign_symmetric(FakeMotor& motor) {
     // and the other kicked. This test pins the speed path down against the same
     // class of bug: same command magnitude, same ramp, same clamp, mirrored.
     motor.set_ceiling(1.0f);
-    motor.set_max_speed(1.0f);   // full scale, so the ceiling is what clamps
-    motor.set_speed_ramp(2.0f);  // m/s^2, an arbitrary slope
+    motor.set_speed_ramp(2.0f);  // rad/s^2, an arbitrary slope
 
-    // Ramp transient: one 100 ms period at 2 m/s^2 = 0.2 m/s, both signs.
+    // Ramp transient: one 100 ms period at 2 rad/s^2 = 0.2 rad/s, both signs.
     for (float command : {0.6f, 0.2f}) {
         const float expected = std::min(command, 0.2f);
         motor.set_speed_target(0.0f);
@@ -637,18 +620,19 @@ void test_speed_path_is_sign_symmetric(FakeMotor& motor) {
         CHECK(std::abs(plus + minus) < 1e-6f);
     }
 
-    // Clamp: symmetric about zero and flagged in both directions.
+    // Clamp: symmetric about zero and flagged in both directions. The rail
+    // ceiling is the only clamp left — the speed limit lives in the cart.
     motor.set_speed_target(1.5f);
     motor.apply_speed_ramp(10.0f);
     CHECK(std::abs(motor.get_applied_speed_target() - 1.0f) < 1e-6f);
     CHECK(motor.is_target_clamped());
-    CHECK(std::abs(motor.target - wheel_rad_s(1.0f)) < 1e-4f);
+    CHECK(std::abs(motor.target - 1.0f) < 1e-4f);
 
     motor.set_speed_target(-1.5f);
     motor.apply_speed_ramp(10.0f);
     CHECK(std::abs(motor.get_applied_speed_target() + 1.0f) < 1e-6f);
     CHECK(motor.is_target_clamped());
-    CHECK(std::abs(motor.target + wheel_rad_s(1.0f)) < 1e-4f);
+    CHECK(std::abs(motor.target + 1.0f) < 1e-4f);
 
     // An in-range command clears the clamp, again in both directions.
     for (float command : {0.5f, -0.5f}) {
@@ -660,7 +644,6 @@ void test_speed_path_is_sign_symmetric(FakeMotor& motor) {
 
     motor.set_speed_target(0.0f);
     motor.set_ceiling(1000.0f);
-    motor.set_max_speed(0.25f);
     motor.set_speed_ramp(2.0f);
 }
 
@@ -689,9 +672,7 @@ int main() {
     CHECK(take_tx() == "M=0\r\n");
 
     test_setpoints(motor);
-    config_max_speed_motor = &motor;
-    test_full_scale_rescales_the_latched_target(motor);
-    test_speed_target_uses_wheel_radius(motor);
+    test_voltage_speed_exclusivity(motor);
     test_enable(motor);
     test_zero(motor);
     test_status(motor);
